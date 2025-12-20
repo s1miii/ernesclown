@@ -101,13 +101,6 @@ body {
     }
 }
 
-/* Hidden YouTube audio */
-iframe {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-}
 </style>
 </head>
 
@@ -119,11 +112,10 @@ iframe {
     <div class="glitch">ERNEST BADUT</div>
 </div>
 
-<!-- Music autoplay (muted for browser policy) -->
-<iframe
-    src="https://www.youtube.com/embed/3m9wqe5SL0Q?autoplay=1&mute=1&loop=1&playlist=3m9wqe5SL0Q"
-    allow="autoplay">
-</iframe>
+<!-- Background music with autoplay -->
+<audio id="bgAudio" loop autoplay>
+    <source src="bg_music.mp3" type="audio/mpeg">
+</audio>
 
 <script>
 const images = ["bg1.png", "bg2.png", "bg3.png", "bg4.png"];
@@ -141,6 +133,15 @@ function changeBackground() {
 
 changeBackground();
 setInterval(changeBackground, 3000);
+
+// Auto-play music on page load
+const audio = document.getElementById("bgAudio");
+audio.play().catch(() => {
+    // If autoplay fails, unmute on first user interaction
+    document.addEventListener("click", () => {
+        audio.play().catch(() => {});
+    }, { once: true });
+});
 </script>
 
 </body>
