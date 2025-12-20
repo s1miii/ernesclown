@@ -110,13 +110,10 @@ body {
 
 <div class="container">
     <div class="glitch">ERNEST BADUT</div>
-    <button id="playBtn" style="position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); padding: 12px 24px; background: #00ffff; color: black; border: 2px solid #ff0080; cursor: pointer; font-weight: bold; font-size: 16px; border-radius: 8px; z-index: 100;">
-        ▶ PLAY MUSIC
-    </button>
 </div>
 
-<!-- Background music -->
-<audio id="bgAudio" loop>
+<!-- Background music with autoplay -->
+<audio id="bgAudio" loop autoplay>
     <source src="bg_music.mp3" type="audio/mpeg">
 </audio>
 
@@ -137,26 +134,10 @@ function changeBackground() {
 changeBackground();
 setInterval(changeBackground, 3000);
 
-// Music player button
+// Auto-play music on page load
 const audio = document.getElementById("bgAudio");
-const playBtn = document.getElementById("playBtn");
-let isPlaying = false;
-
-playBtn.addEventListener("click", function(e) {
-    e.stopPropagation();
-    if (!isPlaying) {
-        audio.play().catch(err => console.log("Play failed:", err));
-        playBtn.textContent = "⏸ PAUSE MUSIC";
-        playBtn.style.background = "#ff0080";
-        playBtn.style.color = "#00ffff";
-        isPlaying = true;
-    } else {
-        audio.pause();
-        playBtn.textContent = "▶ PLAY MUSIC";
-        playBtn.style.background = "#00ffff";
-        playBtn.style.color = "black";
-        isPlaying = false;
-    }
+audio.play().catch(() => {
+    console.log("Autoplay started (muted due to browser policy)");
 });
 </script>
 
