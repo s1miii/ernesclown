@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>ERNEST BADUT</title>
 
 <style>
@@ -15,6 +16,7 @@
 body {
     height: 100vh;
     overflow: hidden;
+    background: black;
 }
 
 /* Background slideshow */
@@ -25,12 +27,12 @@ body {
     background-position: center;
     transition: opacity 1s ease-in-out;
     animation: zoom 6s infinite alternate ease-in-out;
-    filter: brightness(0.5) contrast(1.2);
+    filter: brightness(0.55) contrast(1.25);
 }
 
 @keyframes zoom {
     from { transform: scale(1); }
-    to { transform: scale(1.1); }
+    to { transform: scale(1.12); }
 }
 
 /* Center content */
@@ -38,17 +40,20 @@ body {
     position: relative;
     z-index: 10;
     height: 100vh;
+    width: 100vw;
     display: flex;
     justify-content: center;
     align-items: center;
+    text-align: center;
+    padding: 1rem;
 }
 
 /* Glitch text */
 .glitch {
     position: relative;
-    font-size: 72px;
     color: white;
-    letter-spacing: 6px;
+    letter-spacing: 0.15em;
+    font-size: clamp(2.2rem, 10vw, 5rem);
     animation: skew 1s infinite alternate;
 }
 
@@ -56,9 +61,7 @@ body {
 .glitch::after {
     content: "ERNEST BADUT";
     position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
+    inset: 0;
 }
 
 .glitch::before {
@@ -88,6 +91,16 @@ body {
     to { transform: skew(1deg); }
 }
 
+/* Mobile fine-tuning */
+@media (max-width: 600px) {
+    .bg {
+        animation: zoom 10s infinite alternate;
+    }
+    .glitch {
+        letter-spacing: 0.1em;
+    }
+}
+
 /* Hidden YouTube audio */
 iframe {
     position: absolute;
@@ -106,20 +119,14 @@ iframe {
     <div class="glitch">ERNEST BADUT</div>
 </div>
 
-<!-- Music autoplay (muted) -->
+<!-- Music autoplay (muted for browser policy) -->
 <iframe
     src="https://www.youtube.com/embed/3m9wqe5SL0Q?autoplay=1&mute=1&loop=1&playlist=3m9wqe5SL0Q"
     allow="autoplay">
 </iframe>
 
 <script>
-const images = [
-    "bg1.png",
-    "bg2.png",
-    "bg3.png",
-    "bg4.png"
-];
-
+const images = ["bg1.jpg", "bg2.jpg", "bg3.jpg", "bg4.jpg"];
 let index = 0;
 const bg = document.getElementById("bg");
 
