@@ -1,0 +1,1988 @@
+//@version=6
+// v5.2 (2026-12-15): v5.1 + fix #2 below (while loop). Bitwise operators (& | <<) removed — Pine has none;
+// bit test/set now via math.floor(ev / math.pow(2, hIdx)) % 2 and ev + int(math.pow(2, hIdx)).
+// Same logic, same validation registry.
+// v5.2 fix #2: reverse for-loop "by -1" is illegal in Pine (step must be > 0) —
+// replaced with while i >= 0, decrementing i at the end of the loop body.
+// v5.3 fix #3: "historical offset beyond buffer limit" — twin scan uses dynamic
+// history index close[d + k + 1]; Pine auto-detects max_bars_back only from constant
+// offsets (20 here), so declare max_bars_back=1020 (lookback max 1000 + pattern max 20).
+// No signal logic changed — same scan, same validation.
+// v6 (2026-12-15, Phase 12, QRR VISUAL — display only, no signal logic changed):
+//   V1 historical BUY/SELL labels at trigger candles (tiny, green/red, dedup + cap 30).
+//   V2 pending labels + TP/SL tags created at bar_index + futureX (future area).
+//   V3 pending label shrunk to 2 lines, semi-transparent; detail moved to tooltip + panel.
+//   V4 top-left panel replaced by compact 6-row QRR panel (title, price, BUY, SELL, forecast, data).
+//   NOT compiled in TradingView (no Pine compiler here): paste with Ctrl+V and confirm.
+// v6.1 (2026-12-15, Phase 13, POSITIONING — display only, no signal logic changed):
+//   G1 pending labels track the last bar while PENDING (x = bar_index + futureX);
+//      tooltip predicted time refreshed the same way (was pinned at born + futureX
+//      and slid into the past). G2 triggered labels anchor forever at the trigger
+//      bar (was: floated at bar_index). G3 tiny historical marker skipped when the
+//      entry label already sits at that trigger bar (it IS the record there);
+//      still drawn when showZones is off. No entry/TP/SL/history value changed.
+//   NOT compiled in TradingView (no Pine compiler here): paste with Ctrl+V and confirm.
+// GOLD MIRROR — Predictive Zones v4 (MASTER UPGRADE, rule-based)
+// ============================================================
+// Built on v3 (gold-mirror-ai-zones-v3.pine). Do NOT rebuild from
+// zero: the v3 prediction layer (rule score + nearest-twin pattern
+// matching + dashed projection), the v2 confirmation layer (order
+// blocks + 9-state machine) and all v3 inputs/defaults are kept.
+// v4 changes vs v3 (full detail in PHASE7-REPORT.md):
+//   1. NEW SETTINGS: label text size (Tiny/Small/Normal), prediction
+//      horizon (1/3/5/10/15 bars — drives the forecast probability,
+//      the pattern split and the projection label), show/hide signal
+//      history table, optional MTF confirmation for PREDICTIVE setups
+//      (default OFF, so v3 behaviour is preserved unless enabled).
+//   2. The combined forecast now uses the twin bull/bear/side split
+//      at the SELECTED horizon instead of always H15; the panel row
+//      reads "Pattern H<n>" accordingly. Projection still draws all
+//      five horizons (0/1/3/5/10/15); only the endpoint label follows
+//      the selected horizon.
+//   3. Minimalist QRR display re-verified: ZERO box.* calls, ZERO
+//      permanent horizontal level plots (only EMA 9/21 plots remain),
+//      text labels ONLY, every label bound to time+price coordinates,
+//      dashed projection lines with xloc.bar_index to the right of
+//      the last candle, bullish/bearish/sideways scenarios visually
+//      distinct (teal/red/gray dashed, expected path yellow dashed).
+//   4. Title stays "Gold Mirror — Predictive Zones", NOT "Gold Mirror
+//      AI": this script is explicit technical rules plus historical
+//      frequencies. Calling it AI would be false (user rule).
+// v5 changes vs v4 (Phase 11, gaps G2-G5, G9-G12):
+//   G2 per-signal confidence (predScore + twin fcProb at creation)
+//      shown on the pending label. G3 per-signal R:R computed from
+//      the setup's actual entry/SL/TP3 distances, shown on the label
+//      (equals tp3R by construction while TP R-multiples are fixed
+//      inputs — computed, not hardcoded). G4 creation + expiry wall
+//      times on the pending label (expiry time is approximate: bar
+//      count x bar duration; the bar-count rule in §2b governs).
+//   G5 INV and EXP counted separately (was one merged INV/EXP).
+//   G9 FVG detection (3-candle rule) + panel row + ±10 score weight.
+//   G10 RSI(14) + MACD(12,26,9) in the rule score, ±10 combined;
+//      weights rebalanced so the total stays clamped ±100 (see the
+//      rule-score comment). G11 explicit DATA UNAVAILABLE row in the
+//      prediction panel + status table when bars are insufficient.
+//   G12 maxHist default 20 -> 50, history table shows 10 rows.
+//   SCORE-CHANGE NOTE: G9/G10 change the rule score, so previously
+//      reported in-sample validation numbers are SUPERSEDED — the
+//      in-script validation table recomputes live from the new score.
+//   NOT compiled in TradingView (no Pine compiler here): the user
+//      must paste this file himself (Ctrl+V) and confirm compilation.
+// HONESTY — PINE vs PYTHON SYNC (read before trusting any number):
+//   - Pine is a SELF-CONTAINED rule-based approximation of the Python
+//     quant core. It CANNOT run XGBoost, DTW over full history, or
+//     the calibrated probabilities of the Python engine. Same zone /
+//     state-machine logic, simplified pattern scoring (squared-distance
+//     nearest twins on the last 300 bars, live bar only). The Python
+//     engine's calibrated probabilities live in the dashboard/app,
+//     NOT in Pine. Do not present Pine output as the Python engine's.
+//   - Real measured Python numbers (Phase 4, predictions written
+//     BEFORE outcomes, 2026-01-02 -> 2026-08-18, n=1,926; parquet
+//     ends 2026-08-18, no Sep-Dec 2026 claim is testable):
+//     XGB directional accuracy T+15 45.3% vs majority baseline 45.8%.
+//     Rule score T+15 20.7%. Pattern forecast T+15 21.4%. Zone
+//     machine (3,375 triggered): TP1 53.3%, TP2 36.6%, TP3 27.9%,
+//     SL 72.1%, mean final R +0.1153/trade, NO costs. Walk-forward
+//     app backtest: 41.1% direction accuracy (117 points). NO measured
+//     number is near a 90% win rate. Pine's in-script validation is
+//     IN-SAMPLE (same chart it runs on) — see the validation table
+//     footer. Never quote a Pine percentage as out-of-sample proof.
+//   - Pattern matching runs ONLY on the last bar (a full scan on every
+//     historical bar would exceed Pine's execution limits). The
+//     in-script validation therefore evaluates the cheap RULE SCORE on
+//     past bars, not the pattern matcher. Twin probabilities have no
+//     historical backtest inside this script.
+//   - If one candle touches both a TP level and the SL, the SL is
+//     assumed first (documented assumption, same as v2/v3).
+// NON-REPAINT: every signal decision is gated on barstate.isconfirmed;
+// HTF data comes only from completed candles (request.security with
+// [1] inside the HTF expression + lookahead_off + gaps_off); no
+// lookahead; confirmed signals never change. The projection scan runs
+// only on the last bar AND only on a confirmed bar.
+// This indicator is NOT a backtesting strategy. Use the companion
+// file "Gold Mirror — Strategy v2" for Strategy Tester backtests.
+// v7 (2026-12-15, Phase 14, CONTINUOUS PREDICTION — display/tracking
+// only, NO signal-logic change):
+//   Q1 multi-pending queue per side (cap queueMax, default 5, input
+//      1-10): a setup is created whenever its criteria are met —
+//      the old buyFree/sellFree gate is gone. A new pending never
+//      deletes or overwrites an existing one (new array slot, new
+//      labels). At the cap the OLDEST live pending is expired first
+//      (EXPIRED-CAP) and recorded, never silently deleted.
+//   Q2 unique ID per prediction, deterministic: "B-<born bar>-<seq>"
+//      / "S-<born bar>-<seq>", stored per pending, shown in the
+//      pending tooltip and in the history table.
+//   Q3 per-pending lifecycle PENDING -> TRIGGERED -> TP1 -> TP2 -> TP3
+//      / SL HIT / INVALIDATED / EXPIRED — same §2b/§2c conditions
+//      as v6.1, applied per slot. Entry/SL/TPs frozen at creation.
+//   Q4 per-prediction history records (cap maxHist = 50): ID,
+//      timestamp, side, entry, TP1/TP2/TP3, SL, confidence, FC
+//      prob, R:R, source, final outcome, highest TP reached.
+//      sigHist text log unchanged (compatibility); the structured
+//      record is the new source of truth for the history table.
+//   Q5 NO VALID SETUP counter: confirmed bars where evaluation ran
+//      but no pending was created on either side. Shown in the QRR
+//      panel, status table and setup table. No signal is ever
+//      invented for those cycles.
+//   Q6 label budget (binding): a finished pending keeps ONLY its
+//      entry label as the historical marker; its TP1/TP2/TP3/SL
+//      tags are deleted at the final state. Finished entry labels
+//      are capped at finLabelsMax (default 100, oldest deleted).
+//      Worst case live: 10 pendings x 5 + 100 finished + 30 hist
+//      markers + 1 projection = 181 < max_labels_count 500.
+//   PARITY: NO strategy-v4. The strategy stays single-slot by
+//      design (one net position, pyramiding=0, fixed exit-order
+//      IDs) — a queue there would be new execution semantics, not
+//      a parity-preserving change. The indicator's queue is
+//      display/tracking; creation CRITERIA are identical. Conse-
+//      quence: the indicator tracks pendings the strategy drops
+//      (created while a side is busy). Shared-logic blocks stay
+//      0-diff in LOGIC; §2a–§2c STORAGE changed (scalars ->
+//      per-pending array slots) — future parity checks compare
+//      logic, not bytes, for those blocks. buyUpper/buyLower
+//      dropped (redundant intermediates); buyLblDone retired
+//      (grey-out is atomic in the §2e sweep); shared buyTp1..3 /
+//      sellTp1..3 scalars retired (TPs now per pending).
+//   NOT compiled in TradingView (no Pine compiler here): paste with Ctrl+V and confirm.
+indicator("Gold Mirror — Predictive Zones v7", shorttitle="GMP Zones v7", overlay=true, max_labels_count=500, max_lines_count=500, max_bars_back=1020)
+
+// ---------- state constants (unchanged from v2) ----------
+S_NONE = 0
+S_PENDING = 1
+S_TRIGGERED = 2
+S_TP1 = 3
+S_TP2 = 4
+S_TP3 = 5
+S_STOPPED = 6
+S_INVALID = 7
+S_EXPIRED = 8
+
+// ---------- inputs: original group, defaults UNCHANGED ----------
+// showZones now toggles the setup TEXT labels (v2 drew zone boxes;
+// v3 has no boxes, so the input controls the text labels instead).
+// showLevels now toggles the TP1/TP2/TP3/SL level tags (v2 plotted
+// permanent horizontal level lines; v3 has no level plots, so the
+// input controls the level text tags instead). Both repurposes are
+// documented in the v3 audit document.
+grp = "Zona & Sinyal"
+swingLen   = input.int(2, "Swing length (konfirmasi delay = nilai ini)", minval=1, maxval=10, group=grp)
+atrLen     = input.int(14, "ATR length", minval=5, maxval=50, group=grp)
+dispMult   = input.float(1.2, "Displacement minimum (x ATR)", minval=0.5, maxval=4, step=0.1, group=grp)
+slBuffer   = input.float(0.12, "Buffer SL (x ATR)", minval=0, maxval=1, step=0.01, group=grp)
+tp1R       = input.float(1.0, "TP1 (R)", minval=0.2, maxval=10, step=0.1, group=grp)
+tp2R       = input.float(2.0, "TP2 (R)", minval=0.4, maxval=20, step=0.1, group=grp)
+tp3R       = input.float(3.0, "TP3 (R)", minval=0.6, maxval=30, step=0.1, group=grp)
+expireBars = input.int(240, "Zona kedaluwarsa (bar)", minval=10, maxval=2000, group=grp)
+showZones  = input.bool(true, "Tampilkan label setup (teks)", group=grp)
+showLevels = input.bool(true, "Tampilkan label level TP/SL", group=grp)
+
+// ---------- inputs: v2 execution & history group ----------
+grpExec = "Eksekusi & Riwayat"
+showPanel = input.bool(true, "Tampilkan panel status & riwayat", group=grpExec)
+maxHist   = input.int(50, "Riwayat sinyal disimpan (entri)", minval=5, maxval=50, group=grpExec)
+queueMax   = input.int(5, "Maks. pending hidup per sisi (antrean v7)", minval=1, maxval=10, group=grpExec)
+
+// ---------- inputs: new in v3 — prediction (rule-based, NOT AI) ----------
+grpPred = "Prediksi (rule-based — bukan AI)"
+predThresh   = input.int(50, "Skor prediktif min. untuk setup (0-100)", minval=10, maxval=90, group=grpPred)
+patternLen   = input.int(10, "Panjang pola pattern matching (candle)", minval=5, maxval=20, group=grpPred)
+twinCount    = input.int(10, "Jumlah twin teratas", minval=5, maxval=20, group=grpPred)
+twinLookback = input.int(300, "Lookback pattern matching (bar)", minval=100, maxval=1000, group=grpPred)
+showProjection = input.bool(true, "Tampilkan proyeksi harga (garis putus-putus)", group=grpPred)
+showPredPanel  = input.bool(true, "Tampilkan panel prediksi", group=grpPred)
+showValidation = input.bool(true, "Tampilkan tabel validasi", group=grpPred)
+showPivots     = input.bool(true, "Tampilkan marker swing (pivot)", group=grpPred)
+mtfConfirm   = input.bool(false, "Konfirmasi MTF untuk setup PREDICTIVE (M15+H1 selaras, default OFF = perilaku v3)", group=grpPred)
+
+// ---------- inputs: baru di v4 — tampilan & horizon ----------
+grpDisp = "Tampilan & Horizon (baru di v4)"
+labelSize    = input.string("Small", "Ukuran teks label", options=["Tiny", "Small", "Normal"], group=grpDisp)
+predHorizon  = input.int(15, "Horizon prediksi (bar)", options=[1, 3, 5, 10, 15], group=grpDisp)
+showHist     = input.bool(true, "Tampilkan tabel riwayat sinyal", group=grpDisp)
+futureX      = input.int(10, "Offset label pending ke masa depan (bar)", minval=2, maxval=30, group=grpDisp)
+showHistLabels = input.bool(true, "Tampilkan label BUY/SELL historis", group=grpDisp)
+histMinGap   = input.int(5, "Jarak min. antar label historis (bar)", minval=1, maxval=20, group=grpDisp)
+histLabelsMax = input.int(30, "Maks. label historis di chart", minval=0, maxval=100, group=grpDisp)
+finLabelsMax = input.int(100, "Maks. label entry selesai di chart (v7)", minval=0, maxval=200, group=grpDisp)
+
+atrVal = ta.atr(atrLen)
+ema9 = ta.ema(close, 9)
+ema21 = ta.ema(close, 21)
+
+// ---------- helpers ----------
+f_clamp(x, lo, hi) =>
+    r = x
+    if r < lo
+        r := lo
+    else if r > hi
+        r := hi
+    r
+
+// MTF trend from COMPLETED HTF candles only. The [1] is applied to
+// the EMA *inside* the security expression, so it is evaluated in
+// the requested timeframe's context: it is the previous HTF bar's
+// EMA. lookahead_off returns only HTF data available at the chart
+// bar's close. Combined, the value can never come from a forming
+// HTF candle: no lookahead, no repaint. Cost: one extra HTF bar of
+// lag, disclosed in the audit document. A na HTF value (early bars)
+// compares false, so the trend is 0 (SIDE) until data exists.
+f_mtfTrend(tf) =>
+    e9Prev = request.security(syminfo.tickerid, tf, ta.ema(close, 9)[1], lookahead=barmerge.lookahead_off, gaps=barmerge.gaps_off)
+    e21Prev = request.security(syminfo.tickerid, tf, ta.ema(close, 21)[1], lookahead=barmerge.lookahead_off, gaps=barmerge.gaps_off)
+    trend = 0
+    if e9Prev > e21Prev
+        trend := 1
+    else if e9Prev < e21Prev
+        trend := -1
+    trend
+
+f_trendText(t) =>
+    txt = "SIDE"
+    if t > 0
+        txt := "NAIK"
+    else if t < 0
+        txt := "TURUN"
+    txt
+
+f_trendColor(t) =>
+    c = color.gray
+    if t > 0
+        c := color.teal
+    else if t < 0
+        c := color.red
+    c
+
+f_stateText(s) =>
+    txt = "NONE"
+    if s == S_PENDING
+        txt := "PENDING"
+    else if s == S_TRIGGERED
+        txt := "TRIGGERED"
+    else if s == S_TP1
+        txt := "TP1 HIT"
+    else if s == S_TP2
+        txt := "TP2 HIT"
+    else if s == S_TP3
+        txt := "TP3 HIT"
+    else if s == S_STOPPED
+        txt := "STOPPED"
+    else if s == S_INVALID
+        txt := "INVALID"
+    else if s == S_EXPIRED
+        txt := "EXPIRED"
+    txt
+
+f_dirText(d) =>
+    txt = "SIDE"
+    if d > 0
+        txt := "BULL"
+    else if d < 0
+        txt := "BEAR"
+    txt
+
+f_strength(s) =>
+    txt = "WEAK"
+    if math.abs(s) >= 50
+        txt := "STRONG"
+    else if math.abs(s) >= 25
+        txt := "MODERATE"
+    txt
+
+f_pctTxt(num, den) =>
+    t = "—"
+    if den > 0
+        t := str.tostring(100.0 * num / den, "#.#") + "%"
+    t
+
+f_lblSize(s) =>
+    r = size.small
+    if s == "Tiny"
+        r := size.tiny
+    else if s == "Normal"
+        r := size.normal
+    r
+
+lblSize = f_lblSize(labelSize)
+
+mtfM5 = f_mtfTrend("5")
+mtfM15 = f_mtfTrend("15")
+mtfH1 = f_mtfTrend("60")
+mtfH4 = f_mtfTrend("240")
+
+// ---------- market structure: confirmed swings ----------
+// ta.pivothigh/low only confirm a pivot swingLen bars after it
+// forms; the markers are drawn back with offset=-swingLen and the
+// values below are updated only on confirmed bars. The delay is
+// disclosed, not hidden. Swing values feed the rule score and the
+// predictive setup entries — never a forming (unconfirmed) pivot.
+ph = ta.pivothigh(high, swingLen, swingLen)
+pl = ta.pivotlow(low, swingLen, swingLen)
+var float lastSwingHigh = na
+var float prevSwingHigh = na
+var float lastSwingLow = na
+var float prevSwingLow = na
+if barstate.isconfirmed
+    if not na(ph)
+        prevSwingHigh := lastSwingHigh
+        lastSwingHigh := ph
+    if not na(pl)
+        prevSwingLow := lastSwingLow
+        lastSwingLow := pl
+
+// ---------- prediction engine, part 1: RULE SCORE (every bar) ----------
+// Weighted components, all computed from CLOSED bars only:
+//   Trend      ±25: EMA9/EMA21 alignment ±12, price vs EMA21 ±8,
+//              MTF agreement (sum of 4 HTF trends) ±5.
+//   Momentum   ±25: ATR-normalised 5- and 10-bar returns.
+//   Structure  ±20: break of last swing high/low ±10 each,
+//              higher-high / lower-low sequence ±10 each.
+//   FVG        ±10: bull gap +10, bear gap -10 (3-candle rule).
+//   Oscillators ±10: RSI(14) ±5, MACD(12,26,9) line vs signal ±5.
+//   Volatility ±10: expanding ATR adds in the direction of the
+//              core score, contracting ATR damps it.
+// Total is clamped to -100..+100 (component maxima sum to exactly
+// 100). Direction: |score| >= 25.
+// This score is the ONLY thing the in-script validation backtests
+// on historical bars (the pattern matcher is live-only, see below).
+// v5 (G9/G10): the score changed — FVG ±10 and RSI+MACD ±10 added,
+// weights rebalanced (trend ±25, momentum ±25, structure ±20,
+// volatility ±10; total still clamped ±100). This SUPERSEDES
+// previously reported in-sample validation numbers: the in-script
+// validation table recomputes live from the new score, so old
+// accuracy figures do not apply to v5 / strategy-v3.
+atrSma = ta.sma(atrVal, 50)
+volRatio = atrVal / atrSma
+roc5n = (close - close[5]) / atrVal
+roc10n = (close - close[10]) / atrVal
+momRaw = roc5n * 0.6 + roc10n * 0.4
+momScore = f_clamp(momRaw * 12.5, -25.0, 25.0)
+mtfSum = mtfM5 + mtfM15 + mtfH1 + mtfH4
+trendScore = 0.0
+if ema9 > ema21
+    trendScore := trendScore + 12.0
+else if ema9 < ema21
+    trendScore := trendScore - 12.0
+if close > ema21
+    trendScore := trendScore + 8.0
+else if close < ema21
+    trendScore := trendScore - 8.0
+trendScore := trendScore + f_clamp(mtfSum * 1.25, -5.0, 5.0)
+structScore = 0.0
+if not na(lastSwingHigh) and close > lastSwingHigh
+    structScore := structScore + 10.0
+if not na(lastSwingLow) and close < lastSwingLow
+    structScore := structScore - 10.0
+if not na(lastSwingHigh) and not na(prevSwingHigh) and lastSwingHigh > prevSwingHigh
+    structScore := structScore + 10.0
+if not na(lastSwingLow) and not na(prevSwingLow) and lastSwingLow < prevSwingLow
+    structScore := structScore - 10.0
+// FVG (v5, G9): 3-candle Fair Value Gap on the just-closed bar.
+// Bull gap when low > high[2]; bear gap when high < low[2].
+fvgBull = low > high[2]
+fvgBear = high < low[2]
+fvgScore = 0.0
+if fvgBull
+    fvgScore := 10.0
+else if fvgBear
+    fvgScore := -10.0
+// Oscillators (v5, G10): RSI(14) + MACD(12,26,9), closed bars only.
+rsiVal = ta.rsi(close, 14)
+[macdLine, macdSig, macdHist] = ta.macd(close, 12, 26, 9)
+oscScore = 0.0
+if not na(rsiVal) and rsiVal > 60
+    oscScore := oscScore + 5.0
+else if not na(rsiVal) and rsiVal < 40
+    oscScore := oscScore - 5.0
+if not na(macdLine) and not na(macdSig) and macdLine > macdSig
+    oscScore := oscScore + 5.0
+else if not na(macdLine) and not na(macdSig) and macdLine < macdSig
+    oscScore := oscScore - 5.0
+coreSum = trendScore + momScore + structScore + fvgScore + oscScore
+coreDir = 0
+if coreSum > 0
+    coreDir := 1
+else if coreSum < 0
+    coreDir := -1
+volScore = 0.0
+if not na(volRatio) and volRatio > 1.2
+    volScore := 10.0 * coreDir
+else if not na(volRatio) and volRatio < 0.8
+    volScore := -10.0 * coreDir
+predScore = f_clamp(coreSum + volScore, -100.0, 100.0)
+predDir = 0
+if predScore >= 25
+    predDir := 1
+else if predScore <= -25
+    predDir := -1
+
+// ---------- per-side state (independent BUY / SELL machines, v2) ----------
+// Entry/SL/TP values are set ONCE at zone creation and never
+// reassigned afterwards (frozen). v7: when a setup reaches a final
+// state, the §2e sweep writes its history record, budgets its
+// labels (entry label kept, greyed, as the historical marker;
+// TP/SL tags deleted) and REMOVES its queue slot — the live
+// variables no longer describe finished setups; the h* history
+// record and lastBuyOutcome/lastSellOutcome do. The final outcome
+// stays visible in the status table until a new setup forms.
+// v3 change: boxes are gone — each side keeps 5 text labels instead
+// (entry/status label + TP1/TP2/TP3/SL tags) per pending.
+// bSource/sSource records where the setup came from: "OB" (order
+// block, v2 logic) or "PRED" (predictive engine, new in v3).
+// ---------- per-side state (v7: QUEUE — parallel arrays, one slot
+// per live pending; buyUpper/buyLower dropped — they were redundant
+// intermediates, buySL = candidate SL net, see v6.1 audit §3) ----------
+// Every slot holds the full record of ONE pending setup (entry/SL/TPs
+// frozen at creation). Slots are appended at creation (oldest =
+// index 0) and REMOVED by the §2e finalize sweep once the pending
+// reaches a final state — so every slot in the array IS a live
+// pending (PENDING / TRIGGERED / TP1 / TP2) and array.size(bState)
+// IS the live count for that side. No var state leaks between
+// pendings: each pending's state lives only in its own array slot,
+// and the §2b/§2c loops address slots by index. buyLblDone is
+// retired: the §2e sweep greys the entry label atomically at the
+// final state, so the one-shot flag has no purpose. Per-side
+// sequence counters make the IDs deterministic:
+// "B-<born bar_index>-<n>" / "S-<born bar_index>-<n>".
+var float[] bEntry = array.new_float(0)
+var float[] bSL = array.new_float(0)
+var float[] bTp1 = array.new_float(0)
+var float[] bTp2 = array.new_float(0)
+var float[] bTp3 = array.new_float(0)
+var int[] bBorn = array.new_int(0)
+var int[] bTrigBar = array.new_int(0)
+var float[] bConf = array.new_float(0)
+var float[] bFcProb = array.new_float(0)
+var float[] bRR = array.new_float(0)
+var int[] bBornTime = array.new_int(0)
+var int[] bExpTime = array.new_int(0)
+var string[] bTipBase = array.new_string(0)
+var int[] bState = array.new_int(0)
+var string[] bResult = array.new_string(0)
+var string[] bSource = array.new_string(0)
+var string[] bId = array.new_string(0)
+var int[] bHiTp = array.new_int(0)
+var label[] bLblEntry = array.new_label(0)
+var label[] bLblTp1 = array.new_label(0)
+var label[] bLblTp2 = array.new_label(0)
+var label[] bLblTp3 = array.new_label(0)
+var label[] bLblSL = array.new_label(0)
+var bool[] bWas = array.new_bool(0)
+var int bSeq = 0
+
+var float[] sEntry = array.new_float(0)
+var float[] sSL = array.new_float(0)
+var float[] sTp1 = array.new_float(0)
+var float[] sTp2 = array.new_float(0)
+var float[] sTp3 = array.new_float(0)
+var int[] sBorn = array.new_int(0)
+var int[] sTrigBar = array.new_int(0)
+var float[] sConf = array.new_float(0)
+var float[] sFcProb = array.new_float(0)
+var float[] sRR = array.new_float(0)
+var int[] sBornTime = array.new_int(0)
+var int[] sExpTime = array.new_int(0)
+var string[] sTipBase = array.new_string(0)
+var int[] sState = array.new_int(0)
+var string[] sResult = array.new_string(0)
+var string[] sSource = array.new_string(0)
+var string[] sId = array.new_string(0)
+var int[] sHiTp = array.new_int(0)
+var label[] sLblEntry = array.new_label(0)
+var label[] sLblTp1 = array.new_label(0)
+var label[] sLblTp2 = array.new_label(0)
+var label[] sLblTp3 = array.new_label(0)
+var label[] sLblSL = array.new_label(0)
+var bool[] sWas = array.new_bool(0)
+var int sSeq = 0
+
+// Per-prediction history records (v7, §6): bounded store, cap
+// maxHist (same as sigHist). Written ONCE per finished prediction
+// by the §2e sweep. sigHist stays as-is (append-only text log).
+var string[] hId = array.new_string(0)
+var int[] hTime = array.new_int(0)
+var string[] hSide = array.new_string(0)
+var float[] hEntry = array.new_float(0)
+var float[] hTp1 = array.new_float(0)
+var float[] hTp2 = array.new_float(0)
+var float[] hTp3 = array.new_float(0)
+var float[] hSL = array.new_float(0)
+var float[] hConf = array.new_float(0)
+var float[] hFcProb = array.new_float(0)
+var float[] hRR = array.new_float(0)
+var string[] hSource = array.new_string(0)
+var string[] hOutcome = array.new_string(0)
+var int[] hHiTp = array.new_int(0)
+
+// Empty-cycle accounting (v7, H5): evaluated confirmed bars vs
+// bars that produced no new pending on either side.
+var int evalCycles = 0
+var int noValidCycles = 0
+// Last finished outcome per side (shown in the status table when
+// no pending is live on that side).
+var string lastBuyOutcome = na
+var string lastSellOutcome = na
+// Finished entry-label markers kept on chart (v7 label budget):
+// the §2e sweep keeps ONLY the entry label of a finished setup
+// and tracks it here so the oldest is deleted past finLabelsMax.
+var label[] finLabels = array.new_label(0)
+
+// Forecast probability (v5, G2): declared HERE, before the state
+// machine, because §2a captures it at setup creation while the twin
+// scan that updates it runs later in the indicator file. The strategy
+// has no twin scan (display/forecast only, deliberately excluded
+// from signal generation), so fcProb stays na there.
+var float fcProb = na
+
+// Cooldown trackers for setup creation (bars).
+var int lastObBuyBar = -10000
+var int lastPredBuyBar = -10000
+var int lastObSellBar = -10000
+var int lastPredSellBar = -10000
+
+// Setup outcome counters, split by source — these are the TP/SL
+// hit rates shown in the validation table. Incremented exactly
+// once per event, at the event, using the setup's frozen source.
+var int obTrig = 0
+var int obTp1 = 0
+var int obTp2 = 0
+var int obTp3 = 0
+var int obStop = 0
+var int obInv = 0
+var int obExp = 0
+var int prTrig = 0
+var int prTp1 = 0
+var int prTp2 = 0
+var int prTp3 = 0
+var int prStop = 0
+var int prInv = 0
+var int prExp = 0
+
+// ---------- validation registry: rule-score predictions ----------
+// Every time the rule-score direction CHANGES on a confirmed bar,
+// the prediction is recorded BEFORE its outcome can be known:
+// direction, close and ATR at the prediction bar. Horizons
+// 1/3/5/10/15 are evaluated only when their target bar arrives
+// (bar_index >= predBar + horizon), so no outcome is ever read
+// before it exists. pEval is a bitmask: bit hIdx = horizon hIdx
+// already evaluated. A prediction is removed once all 5 horizons
+// resolved. The registry is capped at 150 entries (oldest dropped).
+// LIMITATION, stated honestly: samples are recorded on direction
+// changes, so consecutive predictions overlap in time and are not
+// independent; the effective sample size is smaller than n.
+// The validation covers the RULE SCORE only — the pattern matcher
+// runs live-only (last bar) and cannot be evaluated historically
+// inside Pine. See the audit document.
+var int[] pBar = array.new_int(0)
+var int[] pDir = array.new_int(0)
+var float[] pClose = array.new_float(0)
+var float[] pAtr = array.new_float(0)
+var int[] pEval = array.new_int(0)
+var int[] horizons = array.from(1, 3, 5, 10, 15)
+var int[] accN = array.new_int(5, 0)
+var int[] accCorr = array.new_int(5, 0)
+var int[] accPredB = array.new_int(5, 0)
+var int[] accTpB = array.new_int(5, 0)
+var int[] accActB = array.new_int(5, 0)
+var int[] accPredS = array.new_int(5, 0)
+var int[] accTpS = array.new_int(5, 0)
+var int[] accActS = array.new_int(5, 0)
+
+// Historical signal record (oldest first, trimmed to maxHist).
+var string[] sigHist = array.new_string(0)
+
+// Historical BUY/SELL chart labels (v6, V1): one-shot tiny labels
+// placed at the trigger candle, never moved afterwards. Tracked in
+// an array so the chart keeps at most histLabelsMax of them (oldest
+// deleted first). lastHistBar dedups labels that would collide.
+var label[] histLabels = array.new_label(0)
+var int lastHistBar = -10000
+
+// v7: derived TP levels are NO LONGER shared scalars — each pending
+// stores its own frozen TP1/TP2/TP3 (bTp1/bTp2/bTp3, sTp1/sTp2/sTp3)
+// computed at creation from its own entry/SL with the same formula
+// (entry ± tpR x |entry − SL|). The shared-scalar form could only
+// hold one setup's levels at a time.
+
+// v7: buyFree/sellFree are RETIRED — creation is no longer gated on
+// the side being free (§2a enforces only the queueMax cap). The
+// per-pending was-active snapshot (bWas/sWas) is built at the top
+// of the confirmed-bar block, before §2a appends new pendings, so
+// a setup can never be stopped on its own trigger bar (same rule
+// as the v6.1 buyWasActive/sellWasActive series).
+
+// ---------- zone detection: order block (v2, unchanged) ----------
+// Bullish order block: bearish candle + displacement breaking prior high.
+// All references are to CLOSED bars ([1] and [4]); the whole
+// detection is gated on barstate.isconfirmed below.
+priorHigh = ta.highest(high, 20)[4]
+bullDisp = close[1] - low[4] >= dispMult * atrVal and close[1] > priorHigh
+newBuyZone = barstate.isconfirmed and close[4] < open[4] and bullDisp
+
+// Bearish order block: bullish candle + displacement breaking prior low.
+priorLow = ta.lowest(low, 20)[4]
+bearDisp = high[4] - close[1] >= dispMult * atrVal and close[1] < priorLow
+newSellZone = barstate.isconfirmed and close[4] > open[4] and bearDisp
+
+// ---------- predictive setup triggers (new in v3) ----------
+// A predictive BUY is published BEFORE price reaches entry: the
+// entry is the last confirmed swing high + a small buffer (a
+// breakout entry above current price), the SL is the last
+// confirmed swing low minus the usual buffer. It only fires when
+// the rule score is strong, the entry is within 3 ATR above the
+// close (reachable, not absurd), the risk span is at least 0.5 ATR,
+// the higher timeframes are not doubly against it, and the side
+// has not had a predictive setup in the last 30 bars nor an
+// order-block zone in the last 10 bars. The setup is PENDING until
+// the v2 confirmation layer triggers it — prediction and
+// confirmation stay separate by construction.
+float predBuyEntry = na
+float predBuySL = na
+bool predBuyTrigger = false
+if barstate.isconfirmed and predScore >= predThresh and not na(lastSwingHigh) and not na(lastSwingLow)
+    eBuy = lastSwingHigh + 0.1 * atrVal
+    sBuy = lastSwingLow - slBuffer * atrVal
+    if eBuy > close and eBuy - close <= 3.0 * atrVal and eBuy - sBuy >= 0.5 * atrVal and not (mtfM15 < 0 and mtfH1 < 0) and bar_index - lastPredBuyBar >= 30 and bar_index - lastObBuyBar >= 10 and (not mtfConfirm or (mtfM15 > 0 and mtfH1 > 0))
+        predBuyEntry := eBuy
+        predBuySL := sBuy
+        predBuyTrigger := true
+
+float predSellEntry = na
+float predSellSL = na
+bool predSellTrigger = false
+if barstate.isconfirmed and predScore <= -predThresh and not na(lastSwingHigh) and not na(lastSwingLow)
+    eSell = lastSwingLow - 0.1 * atrVal
+    sSell = lastSwingHigh + slBuffer * atrVal
+    if eSell < close and close - eSell <= 3.0 * atrVal and sSell - eSell >= 0.5 * atrVal and not (mtfM15 > 0 and mtfH1 > 0) and bar_index - lastPredSellBar >= 30 and bar_index - lastObSellBar >= 10 and (not mtfConfirm or (mtfM15 < 0 and mtfH1 < 0))
+        predSellEntry := eSell
+        predSellSL := sSell
+        predSellTrigger := true
+
+// ---------- setup candidates: order block wins ties ----------
+// Exactly one setup per side per bar. The candidate carries the
+// frozen entry/SL and the source tag ("OB" or "PRED").
+float buyCandEntry = na
+float buyCandSL = na
+string buyCandSrc = ""
+if newBuyZone
+    buyCandEntry := high[4]
+    buyCandSL := low[4] - slBuffer * atrVal
+    buyCandSrc := "OB"
+else if predBuyTrigger
+    buyCandEntry := predBuyEntry
+    buyCandSL := predBuySL
+    buyCandSrc := "PRED"
+
+float sellCandEntry = na
+float sellCandSL = na
+string sellCandSrc = ""
+if newSellZone
+    sellCandEntry := low[4]
+    sellCandSL := high[4] + slBuffer * atrVal
+    sellCandSrc := "OB"
+else if predSellTrigger
+    sellCandEntry := predSellEntry
+    sellCandSL := predSellSL
+    sellCandSrc := "PRED"
+
+// ---------- per-bar one-shot event flags (re-initialised every bar) ----------
+buyZoneEvent = false
+sellZoneEvent = false
+buyTriggerEvent = false
+sellTriggerEvent = false
+buyTp1Event = false
+buyTp2Event = false
+buyTp3Event = false
+sellTp1Event = false
+sellTp2Event = false
+sellTp3Event = false
+buyStopEvent = false
+sellStopEvent = false
+buyInvalidEvent = false
+sellInvalidEvent = false
+buyExpireEvent = false
+sellExpireEvent = false
+fcBullEvent = false
+fcBearEvent = false
+
+// Accumulated history text for this bar (may hold several events).
+string buyEvt = ""
+string sellEvt = ""
+
+// v7: true when §2a created a pending on that side this bar
+// (drives the NO VALID SETUP counter in §2f).
+bool buyCreated = false
+bool sellCreated = false
+
+// ---------- state machine: everything below runs on CONFIRMED bars only ----------
+if barstate.isconfirmed
+    // v7: snapshot per-pending was-active BEFORE §2a appends new
+    // pendings (a setup created this bar is never stopped on its
+    // own trigger bar — same rule as v6.1 buyWasActive).
+    array.clear(bWas)
+    k = 0
+    while k < array.size(bState)
+        array.push(bWas, array.get(bState, k) == S_TRIGGERED or array.get(bState, k) == S_TP1 or array.get(bState, k) == S_TP2)
+        k := k + 1
+    array.clear(sWas)
+    k := 0
+    while k < array.size(sState)
+        array.push(sWas, array.get(sState, k) == S_TRIGGERED or array.get(sState, k) == S_TP1 or array.get(sState, k) == S_TP2)
+        k := k + 1
+    // ----- 2a. new setups (v7: QUEUE — created whenever criteria
+    // met; the queueMax cap is enforced inside each creation block) -----
+    // Text labels only: one status/entry label at the entry price
+    // plus TP1/TP2/TP3/SL tags at their own prices (gated by
+    // showLevels). No boxes, no plotted level lines.
+    if not na(buyCandEntry)
+        // v7 queue cap: if the side already holds queueMax live
+        // pendings, the OLDEST (index 0) is expired first and
+        // recorded — never silently deleted. The §2e sweep writes
+        // its history record and budgets its labels this bar.
+        if array.size(bState) >= queueMax
+            array.set(bState, 0, S_EXPIRED)
+            array.set(bResult, 0, "EXPIRED-CAP 0R")
+            buyExpireEvent := true
+            buyEvt := buyEvt + "BUY EXPIRED-CAP [" + array.get(bId, 0) + "]; "
+            if array.get(bSource, 0) == "OB"
+                obExp := obExp + 1
+            else
+                prExp := prExp + 1
+        bSeq := bSeq + 1
+        string bIdNew = "B-" + str.tostring(bar_index) + "-" + str.tostring(bSeq)
+        // Entry/SL frozen at creation (same formulas as v6.1 §2a:
+        // buyUpper/buyLower were redundant intermediates, net
+        // entry = candidate entry, SL = candidate SL).
+        float eNew = buyCandEntry
+        float sNew = buyCandSL
+        float tp1v = eNew + tp1R * (eNew - sNew)
+        float tp2v = eNew + tp2R * (eNew - sNew)
+        float tp3v = eNew + tp3R * (eNew - sNew)
+        // G2/G3: capture the score, twin probability and R:R of THIS
+        // setup at creation. R:R is computed from this setup's
+        // actual entry/SL/TP3 distances, not hardcoded: with fixed
+        // tp1R/tp2R/tp3R inputs it equals tp3R by construction.
+        float confNew = predScore
+        float fcNew = fcProb
+        float rrNew = na
+        float riskNew = eNew - sNew
+        if riskNew > 0
+            rrNew := (tp3v - eNew) / riskNew
+        int bornT = time
+        // Expiry is a bar count, not a wall-clock time: this is the
+        // creation time + expireBars chart bars, converted with the
+        // chart's bar duration. Approximate on irregular sessions
+        // (weekend gaps, holidays) — the bar-count expiry in §2b is
+        // the authoritative rule, this time is display only.
+        int expT = time + expireBars * timeframe.in_seconds() * 1000
+        string confTxt = na(confNew) ? "CONF —" : "CONF " + str.tostring(confNew, "#.#")
+        string fcTxt = na(fcNew) ? "FC —" : "FC " + str.tostring(fcNew, "#.#") + "%"
+        string rrTxt = na(rrNew) ? "RR —" : "RR 1:" + str.tostring(rrNew, "#.#")
+        string timeTxt = "DIBUAT " + str.format_time(bornT, "HH:mm", "Asia/Jakarta") + " • EXP ~" + str.format_time(expT, "HH:mm", "Asia/Jakarta")
+        string tipBase = confTxt + " • " + fcTxt + " • " + rrTxt + "\n" + timeTxt
+        string tipTxt = tipBase + "\nID " + bIdNew + "\nPrediksi ~" + str.format_time(time + futureX * timeframe.in_seconds() * 1000, "HH:mm", "Asia/Jakarta")
+        // v6 (V2/V3): small QRR-style pending label in the FUTURE area
+        // (bar_index + futureX, same x for both sides), 2 lines only,
+        // semi-transparent green. Full detail lives in the tooltip
+        // (hover) and in the top-left panel's BUY row.
+        string lblTxt = "PENDING BUY\n" + str.tostring(eNew, format.mintick)
+        label lblE = na
+        label lbl1 = na
+        label lbl2 = na
+        label lbl3 = na
+        label lblS = na
+        if showZones
+            lblE := label.new(bar_index + futureX, eNew, lblTxt, style=label.style_label_up, color=color.new(color.green, 25), textcolor=color.white, size=lblSize, tooltip=tipTxt)
+            if showLevels
+                lbl1 := label.new(bar_index + futureX, tp1v, "TP1 " + str.tostring(tp1v, format.mintick), style=label.style_none, textcolor=color.green, size=lblSize)
+                lbl2 := label.new(bar_index + futureX, tp2v, "TP2 " + str.tostring(tp2v, format.mintick), style=label.style_none, textcolor=color.green, size=lblSize)
+                lbl3 := label.new(bar_index + futureX, tp3v, "TP3 " + str.tostring(tp3v, format.mintick), style=label.style_none, textcolor=color.teal, size=lblSize)
+                lblS := label.new(bar_index + futureX, sNew, "SL " + str.tostring(sNew, format.mintick), style=label.style_none, textcolor=color.red, size=lblSize)
+        array.push(bEntry, eNew)
+        array.push(bSL, sNew)
+        array.push(bTp1, tp1v)
+        array.push(bTp2, tp2v)
+        array.push(bTp3, tp3v)
+        array.push(bBorn, bar_index)
+        array.push(bTrigBar, na)
+        array.push(bConf, confNew)
+        array.push(bFcProb, fcNew)
+        array.push(bRR, rrNew)
+        array.push(bBornTime, bornT)
+        array.push(bExpTime, expT)
+        array.push(bTipBase, tipBase)
+        array.push(bState, S_PENDING)
+        array.push(bResult, na)
+        array.push(bSource, buyCandSrc)
+        array.push(bId, bIdNew)
+        array.push(bHiTp, 0)
+        array.push(bLblEntry, lblE)
+        array.push(bLblTp1, lbl1)
+        array.push(bLblTp2, lbl2)
+        array.push(bLblTp3, lbl3)
+        array.push(bLblSL, lblS)
+        buyZoneEvent := true
+        buyCreated := true
+        buyEvt := buyEvt + "BUY ZONE (" + buyCandSrc + ") " + str.tostring(eNew, format.mintick) + " [" + bIdNew + "]; "
+        if buyCandSrc == "OB"
+            lastObBuyBar := bar_index
+        else
+            lastPredBuyBar := bar_index
+    if not na(sellCandEntry)
+        // v7 queue cap: see BUY — oldest live pending expired first
+        // (EXPIRED-CAP), recorded, never silently deleted.
+        if array.size(sState) >= queueMax
+            array.set(sState, 0, S_EXPIRED)
+            array.set(sResult, 0, "EXPIRED-CAP 0R")
+            sellExpireEvent := true
+            sellEvt := sellEvt + "SELL EXPIRED-CAP [" + array.get(sId, 0) + "]; "
+            if array.get(sSource, 0) == "OB"
+                obExp := obExp + 1
+            else
+                prExp := prExp + 1
+        sSeq := sSeq + 1
+        string sIdNew = "S-" + str.tostring(bar_index) + "-" + str.tostring(sSeq)
+        // Entry/SL frozen at creation (same formulas as v6.1 §2a).
+        float eNew = sellCandEntry
+        float sNew = sellCandSL
+        float stp1v = eNew - tp1R * (sNew - eNew)
+        float stp2v = eNew - tp2R * (sNew - eNew)
+        float stp3v = eNew - tp3R * (sNew - eNew)
+        // G2/G3: same capture as BUY (score + twin probability now,
+        // R:R below from this setup's actual entry/SL/TP3 distances).
+        float confNew = predScore
+        float fcNew = fcProb
+        float rrNew = na
+        float riskNew = sNew - eNew
+        if riskNew > 0
+            rrNew := (eNew - stp3v) / riskNew
+        int bornT = time
+        // Expiry time: see the BUY comment above — bar count x bar
+        // duration, approximate on irregular sessions, display only.
+        int expT = time + expireBars * timeframe.in_seconds() * 1000
+        string confTxt = na(confNew) ? "CONF —" : "CONF " + str.tostring(confNew, "#.#")
+        string fcTxt = na(fcNew) ? "FC —" : "FC " + str.tostring(fcNew, "#.#") + "%"
+        string rrTxt = na(rrNew) ? "RR —" : "RR 1:" + str.tostring(rrNew, "#.#")
+        string timeTxt = "DIBUAT " + str.format_time(bornT, "HH:mm", "Asia/Jakarta") + " • EXP ~" + str.format_time(expT, "HH:mm", "Asia/Jakarta")
+        string tipBase = confTxt + " • " + fcTxt + " • " + rrTxt + "\n" + timeTxt
+        string tipTxt = tipBase + "\nID " + sIdNew + "\nPrediksi ~" + str.format_time(time + futureX * timeframe.in_seconds() * 1000, "HH:mm", "Asia/Jakarta")
+        // v6 (V2/V3): small QRR-style pending label in the FUTURE area
+        // (bar_index + futureX, same x for both sides), 2 lines only,
+        // semi-transparent red. Full detail lives in the tooltip
+        // (hover) and in the top-left panel's SELL row.
+        string lblTxt = "PENDING SELL\n" + str.tostring(eNew, format.mintick)
+        label lblE = na
+        label lbl1 = na
+        label lbl2 = na
+        label lbl3 = na
+        label lblS = na
+        if showZones
+            lblE := label.new(bar_index + futureX, eNew, lblTxt, style=label.style_label_down, color=color.new(color.red, 25), textcolor=color.white, size=lblSize, tooltip=tipTxt)
+            if showLevels
+                lbl1 := label.new(bar_index + futureX, stp1v, "TP1 " + str.tostring(stp1v, format.mintick), style=label.style_none, textcolor=color.orange, size=lblSize)
+                lbl2 := label.new(bar_index + futureX, stp2v, "TP2 " + str.tostring(stp2v, format.mintick), style=label.style_none, textcolor=color.orange, size=lblSize)
+                lbl3 := label.new(bar_index + futureX, stp3v, "TP3 " + str.tostring(stp3v, format.mintick), style=label.style_none, textcolor=color.yellow, size=lblSize)
+                lblS := label.new(bar_index + futureX, sNew, "SL " + str.tostring(sNew, format.mintick), style=label.style_none, textcolor=color.red, size=lblSize)
+        array.push(sEntry, eNew)
+        array.push(sSL, sNew)
+        array.push(sTp1, stp1v)
+        array.push(sTp2, stp2v)
+        array.push(sTp3, stp3v)
+        array.push(sBorn, bar_index)
+        array.push(sTrigBar, na)
+        array.push(sConf, confNew)
+        array.push(sFcProb, fcNew)
+        array.push(sRR, rrNew)
+        array.push(sBornTime, bornT)
+        array.push(sExpTime, expT)
+        array.push(sTipBase, tipBase)
+        array.push(sState, S_PENDING)
+        array.push(sResult, na)
+        array.push(sSource, sellCandSrc)
+        array.push(sId, sIdNew)
+        array.push(sHiTp, 0)
+        array.push(sLblEntry, lblE)
+        array.push(sLblTp1, lbl1)
+        array.push(sLblTp2, lbl2)
+        array.push(sLblTp3, lbl3)
+        array.push(sLblSL, lblS)
+        sellZoneEvent := true
+        sellCreated := true
+        sellEvt := sellEvt + "SELL ZONE (" + sellCandSrc + ") " + str.tostring(eNew, format.mintick) + " [" + sIdNew + "]; "
+        if sellCandSrc == "OB"
+            lastObSellBar := bar_index
+        else
+            lastPredSellBar := bar_index
+
+    // ----- 2b. pending-zone transitions (trigger / invalidate / expire) -----
+    // v7: one transition per bar PER PENDING (if / else if chain).
+    i2bB = 0
+    while i2bB < array.size(bState)
+        if array.get(bState, i2bB) == S_PENDING
+            float e = array.get(bEntry, i2bB)
+            float s = array.get(bSL, i2bB)
+            if low <= e and close > s
+                array.set(bState, i2bB, S_TRIGGERED)
+                buyTriggerEvent := true
+                array.set(bTrigBar, i2bB, bar_index)
+                buyEvt := buyEvt + "BUY TRIGGER " + str.tostring(e, format.mintick) + " [" + array.get(bId, i2bB) + "]; "
+                if array.get(bSource, i2bB) == "OB"
+                    obTrig := obTrig + 1
+                else
+                    prTrig := prTrig + 1
+                label le = array.get(bLblEntry, i2bB)
+                if not na(le)
+                    label.set_text(le, "BUY ACTIVE\nENTRY " + str.tostring(e, format.mintick))
+                    label.set_color(le, color.teal)
+                // v6.1 (G3): skip the tiny marker when the entry label
+                // already sits at this trigger bar (it IS the record
+                // there); the marker is still drawn when showZones is
+                // off and no entry label exists.
+                if showHistLabels and histLabelsMax > 0 and bar_index - lastHistBar >= histMinGap and na(le)
+                    array.push(histLabels, label.new(bar_index, low, "BUY", style=label.style_label_up, color=color.new(color.green, 30), textcolor=color.white, size=size.tiny))
+                    lastHistBar := bar_index
+                    if array.size(histLabels) > histLabelsMax
+                        label.delete(array.shift(histLabels))
+            else if close <= s
+                array.set(bState, i2bB, S_INVALID)
+                buyInvalidEvent := true
+                array.set(bResult, i2bB, "INVALID 0R")
+                buyEvt := buyEvt + "BUY INVALID [" + array.get(bId, i2bB) + "]; "
+                if array.get(bSource, i2bB) == "OB"
+                    obInv := obInv + 1
+                else
+                    prInv := prInv + 1
+            else if bar_index - array.get(bBorn, i2bB) > expireBars
+                array.set(bState, i2bB, S_EXPIRED)
+                buyExpireEvent := true
+                array.set(bResult, i2bB, "EXPIRED 0R")
+                buyEvt := buyEvt + "BUY EXPIRED [" + array.get(bId, i2bB) + "]; "
+                if array.get(bSource, i2bB) == "OB"
+                    obExp := obExp + 1
+                else
+                    prExp := prExp + 1
+        i2bB := i2bB + 1
+    i2bS = 0
+    while i2bS < array.size(sState)
+        if array.get(sState, i2bS) == S_PENDING
+            float e = array.get(sEntry, i2bS)
+            float s = array.get(sSL, i2bS)
+            if high >= e and close < s
+                array.set(sState, i2bS, S_TRIGGERED)
+                sellTriggerEvent := true
+                array.set(sTrigBar, i2bS, bar_index)
+                sellEvt := sellEvt + "SELL TRIGGER " + str.tostring(e, format.mintick) + " [" + array.get(sId, i2bS) + "]; "
+                if array.get(sSource, i2bS) == "OB"
+                    obTrig := obTrig + 1
+                else
+                    prTrig := prTrig + 1
+                label le = array.get(sLblEntry, i2bS)
+                if not na(le)
+                    label.set_text(le, "SELL ACTIVE\nENTRY " + str.tostring(e, format.mintick))
+                    label.set_color(le, color.red)
+                // v6.1 (G3): see BUY — marker skipped when the entry
+                // label already sits at this trigger bar.
+                if showHistLabels and histLabelsMax > 0 and bar_index - lastHistBar >= histMinGap and na(le)
+                    array.push(histLabels, label.new(bar_index, high, "SELL", style=label.style_label_down, color=color.new(color.red, 30), textcolor=color.white, size=size.tiny))
+                    lastHistBar := bar_index
+                    if array.size(histLabels) > histLabelsMax
+                        label.delete(array.shift(histLabels))
+            else if close >= s
+                array.set(sState, i2bS, S_INVALID)
+                sellInvalidEvent := true
+                array.set(sResult, i2bS, "INVALID 0R")
+                sellEvt := sellEvt + "SELL INVALID [" + array.get(sId, i2bS) + "]; "
+                if array.get(sSource, i2bS) == "OB"
+                    obInv := obInv + 1
+                else
+                    prInv := prInv + 1
+            else if bar_index - array.get(sBorn, i2bS) > expireBars
+                array.set(sState, i2bS, S_EXPIRED)
+                sellExpireEvent := true
+                array.set(sResult, i2bS, "EXPIRED 0R")
+                sellEvt := sellEvt + "SELL EXPIRED [" + array.get(sId, i2bS) + "]; "
+                if array.get(sSource, i2bS) == "OB"
+                    obExp := obExp + 1
+                else
+                    prExp := prExp + 1
+        i2bS := i2bS + 1
+
+    // ----- 2c. active-setup TP/SL (SL checked FIRST, every bar) -----
+    // ASSUMPTION (documented): if a single candle touches both a TP
+    // level and the SL, the SL is assumed to have been touched first,
+    // so the setup is STOPPED and no TP event is recorded for that
+    // bar. The chart timeframe cannot prove the true intrabar order.
+    // v7: per pending, using the bar-start was-active snapshot
+    // (bWas) — a slot the §2a cap expired this bar has state
+    // S_EXPIRED, so the state check below skips it even if its
+    // snapshot said active.
+    i2cB = 0
+    while i2cB < array.size(bState)
+        int st = array.get(bState, i2cB)
+        bool was = i2cB < array.size(bWas) and array.get(bWas, i2cB)
+        if was and (st == S_TRIGGERED or st == S_TP1 or st == S_TP2)
+            float e = array.get(bEntry, i2cB)
+            float s = array.get(bSL, i2cB)
+            if low <= s
+                array.set(bState, i2cB, S_STOPPED)
+                buyStopEvent := true
+                array.set(bResult, i2cB, "STOPPED -1R")
+                buyEvt := buyEvt + "BUY SL -1R [" + array.get(bId, i2cB) + "]; "
+                if array.get(bSource, i2cB) == "OB"
+                    obStop := obStop + 1
+                else
+                    prStop := prStop + 1
+                label lsl = array.get(bLblSL, i2cB)
+                if not na(lsl)
+                    label.set_text(lsl, "SL ✗ -1R")
+                    label.set_textcolor(lsl, color.red)
+                label le = array.get(bLblEntry, i2cB)
+                if not na(le)
+                    label.set_text(le, "BUY SL -1R")
+            else
+                // TP cascade: sequential ifs (not else-if) so a gap
+                // through several TP levels records each event once,
+                // in order, on the same bar.
+                if st == S_TRIGGERED and high >= array.get(bTp1, i2cB)
+                    array.set(bState, i2cB, S_TP1)
+                    array.set(bHiTp, i2cB, 1)
+                    buyTp1Event := true
+                    buyEvt := buyEvt + "BUY TP1 +" + str.tostring(tp1R, "#.##") + "R [" + array.get(bId, i2cB) + "]; "
+                    if array.get(bSource, i2cB) == "OB"
+                        obTp1 := obTp1 + 1
+                    else
+                        prTp1 := prTp1 + 1
+                    label l1 = array.get(bLblTp1, i2cB)
+                    if not na(l1)
+                        label.set_text(l1, "TP1 ✓ +" + str.tostring(tp1R, "#.##") + "R")
+                        label.set_textcolor(l1, color.green)
+                if array.get(bState, i2cB) == S_TP1 and high >= array.get(bTp2, i2cB)
+                    array.set(bState, i2cB, S_TP2)
+                    array.set(bHiTp, i2cB, 2)
+                    buyTp2Event := true
+                    buyEvt := buyEvt + "BUY TP2 +" + str.tostring(tp2R, "#.##") + "R [" + array.get(bId, i2cB) + "]; "
+                    if array.get(bSource, i2cB) == "OB"
+                        obTp2 := obTp2 + 1
+                    else
+                        prTp2 := prTp2 + 1
+                    label l2 = array.get(bLblTp2, i2cB)
+                    if not na(l2)
+                        label.set_text(l2, "TP2 ✓ +" + str.tostring(tp2R, "#.##") + "R")
+                        label.set_textcolor(l2, color.green)
+                if array.get(bState, i2cB) == S_TP2 and high >= array.get(bTp3, i2cB)
+                    array.set(bState, i2cB, S_TP3)
+                    array.set(bHiTp, i2cB, 3)
+                    buyTp3Event := true
+                    array.set(bResult, i2cB, "TP3 +" + str.tostring(tp3R, "#.##") + "R")
+                    buyEvt := buyEvt + "BUY TP3 +" + str.tostring(tp3R, "#.##") + "R [" + array.get(bId, i2cB) + "]; "
+                    if array.get(bSource, i2cB) == "OB"
+                        obTp3 := obTp3 + 1
+                    else
+                        prTp3 := prTp3 + 1
+                    label l3 = array.get(bLblTp3, i2cB)
+                    if not na(l3)
+                        label.set_text(l3, "TP3 ✓ +" + str.tostring(tp3R, "#.##") + "R")
+                        label.set_textcolor(l3, color.teal)
+                    label le = array.get(bLblEntry, i2cB)
+                    if not na(le)
+                        label.set_text(le, "BUY TP3 +" + str.tostring(tp3R, "#.##") + "R")
+        i2cB := i2cB + 1
+    i2cS = 0
+    while i2cS < array.size(sState)
+        int st = array.get(sState, i2cS)
+        bool was = i2cS < array.size(sWas) and array.get(sWas, i2cS)
+        if was and (st == S_TRIGGERED or st == S_TP1 or st == S_TP2)
+            float e = array.get(sEntry, i2cS)
+            float s = array.get(sSL, i2cS)
+            if high >= s
+                array.set(sState, i2cS, S_STOPPED)
+                sellStopEvent := true
+                array.set(sResult, i2cS, "STOPPED -1R")
+                sellEvt := sellEvt + "SELL SL -1R [" + array.get(sId, i2cS) + "]; "
+                if array.get(sSource, i2cS) == "OB"
+                    obStop := obStop + 1
+                else
+                    prStop := prStop + 1
+                label lsl = array.get(sLblSL, i2cS)
+                if not na(lsl)
+                    label.set_text(lsl, "SL ✗ -1R")
+                    label.set_textcolor(lsl, color.red)
+                label le = array.get(sLblEntry, i2cS)
+                if not na(le)
+                    label.set_text(le, "SELL SL -1R")
+            else
+                if st == S_TRIGGERED and low <= array.get(sTp1, i2cS)
+                    array.set(sState, i2cS, S_TP1)
+                    array.set(sHiTp, i2cS, 1)
+                    sellTp1Event := true
+                    sellEvt := sellEvt + "SELL TP1 +" + str.tostring(tp1R, "#.##") + "R [" + array.get(sId, i2cS) + "]; "
+                    if array.get(sSource, i2cS) == "OB"
+                        obTp1 := obTp1 + 1
+                    else
+                        prTp1 := prTp1 + 1
+                    label l1 = array.get(sLblTp1, i2cS)
+                    if not na(l1)
+                        label.set_text(l1, "TP1 ✓ +" + str.tostring(tp1R, "#.##") + "R")
+                        label.set_textcolor(l1, color.orange)
+                if array.get(sState, i2cS) == S_TP1 and low <= array.get(sTp2, i2cS)
+                    array.set(sState, i2cS, S_TP2)
+                    array.set(sHiTp, i2cS, 2)
+                    sellTp2Event := true
+                    sellEvt := sellEvt + "SELL TP2 +" + str.tostring(tp2R, "#.##") + "R [" + array.get(sId, i2cS) + "]; "
+                    if array.get(sSource, i2cS) == "OB"
+                        obTp2 := obTp2 + 1
+                    else
+                        prTp2 := prTp2 + 1
+                    label l2 = array.get(sLblTp2, i2cS)
+                    if not na(l2)
+                        label.set_text(l2, "TP2 ✓ +" + str.tostring(tp2R, "#.##") + "R")
+                        label.set_textcolor(l2, color.orange)
+                if array.get(sState, i2cS) == S_TP2 and low <= array.get(sTp3, i2cS)
+                    array.set(sState, i2cS, S_TP3)
+                    array.set(sHiTp, i2cS, 3)
+                    sellTp3Event := true
+                    array.set(sResult, i2cS, "TP3 +" + str.tostring(tp3R, "#.##") + "R")
+                    sellEvt := sellEvt + "SELL TP3 +" + str.tostring(tp3R, "#.##") + "R [" + array.get(sId, i2cS) + "]; "
+                    if array.get(sSource, i2cS) == "OB"
+                        obTp3 := obTp3 + 1
+                    else
+                        prTp3 := prTp3 + 1
+                    label l3 = array.get(sLblTp3, i2cS)
+                    if not na(l3)
+                        label.set_text(l3, "TP3 ✓ +" + str.tostring(tp3R, "#.##") + "R")
+                        label.set_textcolor(l3, color.yellow)
+                    label le = array.get(sLblEntry, i2cS)
+                    if not na(le)
+                        label.set_text(le, "SELL TP3 +" + str.tostring(tp3R, "#.##") + "R")
+        i2cS := i2cS + 1
+
+    // ----- 2e. finalize BUY (v7): per finished pending — write its
+    // history record ONCE, budget its labels (keep ONLY the entry
+    // label as the historical marker, as v6.1 G3), then remove the
+    // slot. A finished pending never stays in the queue.
+    iFinB = 0
+    while iFinB < array.size(bState)
+        int st = array.get(bState, iFinB)
+        if st == S_TP3 or st == S_STOPPED or st == S_INVALID or st == S_EXPIRED
+            array.push(hId, array.get(bId, iFinB))
+            array.push(hTime, array.get(bBornTime, iFinB))
+            array.push(hSide, "BUY")
+            array.push(hEntry, array.get(bEntry, iFinB))
+            array.push(hTp1, array.get(bTp1, iFinB))
+            array.push(hTp2, array.get(bTp2, iFinB))
+            array.push(hTp3, array.get(bTp3, iFinB))
+            array.push(hSL, array.get(bSL, iFinB))
+            array.push(hConf, array.get(bConf, iFinB))
+            array.push(hFcProb, array.get(bFcProb, iFinB))
+            array.push(hRR, array.get(bRR, iFinB))
+            array.push(hSource, array.get(bSource, iFinB))
+            array.push(hOutcome, array.get(bResult, iFinB))
+            array.push(hHiTp, array.get(bHiTp, iFinB))
+            if array.size(hId) > maxHist
+                array.shift(hId)
+                array.shift(hTime)
+                array.shift(hSide)
+                array.shift(hEntry)
+                array.shift(hTp1)
+                array.shift(hTp2)
+                array.shift(hTp3)
+                array.shift(hSL)
+                array.shift(hConf)
+                array.shift(hFcProb)
+                array.shift(hRR)
+                array.shift(hSource)
+                array.shift(hOutcome)
+                array.shift(hHiTp)
+            lastBuyOutcome := array.get(bResult, iFinB) + " [" + array.get(bSource, iFinB) + "]"
+            // Label budget: entry label stays (greyed, result text);
+            // TP1/TP2/TP3/SL tags are deleted. Finished entry labels
+            // are capped at finLabelsMax (oldest deleted first).
+            label le = array.get(bLblEntry, iFinB)
+            if not na(le)
+                label.set_text(le, "BUY " + array.get(bResult, iFinB))
+                label.set_textcolor(le, color.gray)
+                array.push(finLabels, le)
+                if array.size(finLabels) > finLabelsMax
+                    label.delete(array.shift(finLabels))
+            label l1 = array.get(bLblTp1, iFinB)
+            if not na(l1)
+                label.delete(l1)
+            label l2 = array.get(bLblTp2, iFinB)
+            if not na(l2)
+                label.delete(l2)
+            label l3 = array.get(bLblTp3, iFinB)
+            if not na(l3)
+                label.delete(l3)
+            label lsl = array.get(bLblSL, iFinB)
+            if not na(lsl)
+                label.delete(lsl)
+            array.remove(bEntry, iFinB)
+            array.remove(bSL, iFinB)
+            array.remove(bTp1, iFinB)
+            array.remove(bTp2, iFinB)
+            array.remove(bTp3, iFinB)
+            array.remove(bBorn, iFinB)
+            array.remove(bTrigBar, iFinB)
+            array.remove(bConf, iFinB)
+            array.remove(bFcProb, iFinB)
+            array.remove(bRR, iFinB)
+            array.remove(bBornTime, iFinB)
+            array.remove(bExpTime, iFinB)
+            array.remove(bTipBase, iFinB)
+            array.remove(bState, iFinB)
+            array.remove(bResult, iFinB)
+            array.remove(bSource, iFinB)
+            array.remove(bId, iFinB)
+            array.remove(bHiTp, iFinB)
+            array.remove(bLblEntry, iFinB)
+            array.remove(bLblTp1, iFinB)
+            array.remove(bLblTp2, iFinB)
+            array.remove(bLblTp3, iFinB)
+            array.remove(bLblSL, iFinB)
+            // do NOT advance the index: the next slot shifted into place
+        else
+            iFinB := iFinB + 1
+    // ----- 2e. finalize SELL (v7): per finished pending — write its
+    // history record ONCE, budget its labels (keep ONLY the entry
+    // label as the historical marker, as v6.1 G3), then remove the
+    // slot. A finished pending never stays in the queue.
+    iFinS = 0
+    while iFinS < array.size(sState)
+        int st = array.get(sState, iFinS)
+        if st == S_TP3 or st == S_STOPPED or st == S_INVALID or st == S_EXPIRED
+            array.push(hId, array.get(sId, iFinS))
+            array.push(hTime, array.get(sBornTime, iFinS))
+            array.push(hSide, "SELL")
+            array.push(hEntry, array.get(sEntry, iFinS))
+            array.push(hTp1, array.get(sTp1, iFinS))
+            array.push(hTp2, array.get(sTp2, iFinS))
+            array.push(hTp3, array.get(sTp3, iFinS))
+            array.push(hSL, array.get(sSL, iFinS))
+            array.push(hConf, array.get(sConf, iFinS))
+            array.push(hFcProb, array.get(sFcProb, iFinS))
+            array.push(hRR, array.get(sRR, iFinS))
+            array.push(hSource, array.get(sSource, iFinS))
+            array.push(hOutcome, array.get(sResult, iFinS))
+            array.push(hHiTp, array.get(sHiTp, iFinS))
+            if array.size(hId) > maxHist
+                array.shift(hId)
+                array.shift(hTime)
+                array.shift(hSide)
+                array.shift(hEntry)
+                array.shift(hTp1)
+                array.shift(hTp2)
+                array.shift(hTp3)
+                array.shift(hSL)
+                array.shift(hConf)
+                array.shift(hFcProb)
+                array.shift(hRR)
+                array.shift(hSource)
+                array.shift(hOutcome)
+                array.shift(hHiTp)
+            lastSellOutcome := array.get(sResult, iFinS) + " [" + array.get(sSource, iFinS) + "]"
+            // Label budget: entry label stays (greyed, result text);
+            // TP1/TP2/TP3/SL tags are deleted. Finished entry labels
+            // are capped at finLabelsMax (oldest deleted first).
+            label le = array.get(sLblEntry, iFinS)
+            if not na(le)
+                label.set_text(le, "SELL " + array.get(sResult, iFinS))
+                label.set_textcolor(le, color.gray)
+                array.push(finLabels, le)
+                if array.size(finLabels) > finLabelsMax
+                    label.delete(array.shift(finLabels))
+            label l1 = array.get(sLblTp1, iFinS)
+            if not na(l1)
+                label.delete(l1)
+            label l2 = array.get(sLblTp2, iFinS)
+            if not na(l2)
+                label.delete(l2)
+            label l3 = array.get(sLblTp3, iFinS)
+            if not na(l3)
+                label.delete(l3)
+            label lsl = array.get(sLblSL, iFinS)
+            if not na(lsl)
+                label.delete(lsl)
+            array.remove(sEntry, iFinS)
+            array.remove(sSL, iFinS)
+            array.remove(sTp1, iFinS)
+            array.remove(sTp2, iFinS)
+            array.remove(sTp3, iFinS)
+            array.remove(sBorn, iFinS)
+            array.remove(sTrigBar, iFinS)
+            array.remove(sConf, iFinS)
+            array.remove(sFcProb, iFinS)
+            array.remove(sRR, iFinS)
+            array.remove(sBornTime, iFinS)
+            array.remove(sExpTime, iFinS)
+            array.remove(sTipBase, iFinS)
+            array.remove(sState, iFinS)
+            array.remove(sResult, iFinS)
+            array.remove(sSource, iFinS)
+            array.remove(sId, iFinS)
+            array.remove(sHiTp, iFinS)
+            array.remove(sLblEntry, iFinS)
+            array.remove(sLblTp1, iFinS)
+            array.remove(sLblTp2, iFinS)
+            array.remove(sLblTp3, iFinS)
+            array.remove(sLblSL, iFinS)
+            // do NOT advance the index: the next slot shifted into place
+        else
+            iFinS := iFinS + 1
+    // ----- 2d. record this bar's events in the history log -----
+    if buyEvt != ""
+        array.push(sigHist, buyEvt + str.format_time(time, "dd MMM HH:mm", "Asia/Jakarta"))
+        if array.size(sigHist) > maxHist
+            array.shift(sigHist)
+    if sellEvt != ""
+        array.push(sigHist, sellEvt + str.format_time(time, "dd MMM HH:mm", "Asia/Jakarta"))
+        if array.size(sigHist) > maxHist
+            array.shift(sigHist)
+
+    // ----- 2f. empty-cycle accounting (v7, H5) -----
+    // A confirmed bar where evaluation ran but NO new pending was
+    // created on either side: counted, never a signal. The totals
+    // are shown in the QRR panel, the status table and the setup
+    // table as "NO SETUP: n / m cycles".
+    evalCycles := evalCycles + 1
+    if not buyCreated and not sellCreated
+        noValidCycles := noValidCycles + 1
+
+// ---------- validation: record + evaluate rule-score predictions ----------
+// Recorded on direction CHANGE only (less overlap between samples
+// than recording every bar). Each entry is evaluated horizon by
+// horizon as its target bars arrive. Actual direction uses a
+// ±0.5 ATR move threshold: above +0.5 ATR is up, below -0.5 ATR is
+// down, anything between is sideways.
+if barstate.isconfirmed
+    if (na(predDir[1]) or predDir != predDir[1]) and not na(atrVal)
+        array.push(pBar, bar_index)
+        array.push(pDir, predDir)
+        array.push(pClose, close)
+        array.push(pAtr, atrVal)
+        array.push(pEval, 0)
+        if array.size(pBar) > 150
+            array.shift(pBar)
+            array.shift(pDir)
+            array.shift(pClose)
+            array.shift(pAtr)
+            array.shift(pEval)
+    if array.size(pBar) > 0
+        i = array.size(pBar) - 1
+        while i >= 0
+            pb = array.get(pBar, i)
+            ev = array.get(pEval, i)
+            for hIdx = 0 to 4
+                if math.floor(ev / math.pow(2, hIdx)) % 2 == 0 and bar_index >= pb + array.get(horizons, hIdx)
+                    mv = (close - array.get(pClose, i)) / array.get(pAtr, i)
+                    ad = 0
+                    if mv > 0.5
+                        ad := 1
+                    else if mv < -0.5
+                        ad := -1
+                    pd = array.get(pDir, i)
+                    array.set(accN, hIdx, array.get(accN, hIdx) + 1)
+                    if pd == ad
+                        array.set(accCorr, hIdx, array.get(accCorr, hIdx) + 1)
+                    if pd == 1
+                        array.set(accPredB, hIdx, array.get(accPredB, hIdx) + 1)
+                        if ad == 1
+                            array.set(accTpB, hIdx, array.get(accTpB, hIdx) + 1)
+                    if ad == 1
+                        array.set(accActB, hIdx, array.get(accActB, hIdx) + 1)
+                    if pd == -1
+                        array.set(accPredS, hIdx, array.get(accPredS, hIdx) + 1)
+                        if ad == -1
+                            array.set(accTpS, hIdx, array.get(accTpS, hIdx) + 1)
+                    if ad == -1
+                        array.set(accActS, hIdx, array.get(accActS, hIdx) + 1)
+                    ev := ev + int(math.pow(2, hIdx))
+                    array.set(pEval, i, ev)
+            if array.get(pEval, i) == 31
+                array.remove(pBar, i)
+                array.remove(pDir, i)
+                array.remove(pClose, i)
+                array.remove(pAtr, i)
+                array.remove(pEval, i)
+            i := i - 1
+
+// ----- move live setup labels (visual only, v7: per pending) -----
+// Runs on every tick, not only on confirmed bars: it only moves
+// drawings and never changes any signal state.
+// v6.1 (G1/G2): while PENDING the labels track the LAST bar
+// (x = bar_index + futureX) so they stay in the empty area right
+// of the last candle instead of sliding into the past; the tooltip's
+// predicted time is refreshed the same way. Once TRIGGERED they are
+// anchored forever at the trigger bar (x = buyTrigBar / sellTrigBar).
+// v7: the same per pending. Two pendings on one side sit at
+// different entry prices, so their labels stack vertically by
+// price; if two pendings share a nearly identical entry price
+// their labels can overlap — the tooltips (with the unique ID)
+// still tell them apart.
+iMovB = 0
+while iMovB < array.size(bState)
+    int st = array.get(bState, iMovB)
+    if st == S_PENDING or st == S_TRIGGERED or st == S_TP1 or st == S_TP2
+        int lx = bar_index
+        if st == S_PENDING and not na(array.get(bBorn, iMovB))
+            lx := bar_index + futureX
+        else if not na(array.get(bTrigBar, iMovB))
+            lx := array.get(bTrigBar, iMovB)
+        label le = array.get(bLblEntry, iMovB)
+        if not na(le)
+            label.set_x(le, lx)
+            label l1 = array.get(bLblTp1, iMovB)
+            if not na(l1)
+                label.set_x(l1, lx)
+            label l2 = array.get(bLblTp2, iMovB)
+            if not na(l2)
+                label.set_x(l2, lx)
+            label l3 = array.get(bLblTp3, iMovB)
+            if not na(l3)
+                label.set_x(l3, lx)
+            label lsl = array.get(bLblSL, iMovB)
+            if not na(lsl)
+                label.set_x(lsl, lx)
+            if st == S_PENDING and not na(array.get(bTipBase, iMovB))
+                label.set_tooltip(le, array.get(bTipBase, iMovB) + "\nID " + array.get(bId, iMovB) + "\nPrediksi ~" + str.format_time(time + futureX * timeframe.in_seconds() * 1000, "HH:mm", "Asia/Jakarta"))
+    iMovB := iMovB + 1
+iMovS = 0
+while iMovS < array.size(sState)
+    int st = array.get(sState, iMovS)
+    if st == S_PENDING or st == S_TRIGGERED or st == S_TP1 or st == S_TP2
+        int lx = bar_index
+        if st == S_PENDING and not na(array.get(sBorn, iMovS))
+            lx := bar_index + futureX
+        else if not na(array.get(sTrigBar, iMovS))
+            lx := array.get(sTrigBar, iMovS)
+        label le = array.get(sLblEntry, iMovS)
+        if not na(le)
+            label.set_x(le, lx)
+            label l1 = array.get(sLblTp1, iMovS)
+            if not na(l1)
+                label.set_x(l1, lx)
+            label l2 = array.get(sLblTp2, iMovS)
+            if not na(l2)
+                label.set_x(l2, lx)
+            label l3 = array.get(sLblTp3, iMovS)
+            if not na(l3)
+                label.set_x(l3, lx)
+            label lsl = array.get(sLblSL, iMovS)
+            if not na(lsl)
+                label.set_x(lsl, lx)
+            if st == S_PENDING and not na(array.get(sTipBase, iMovS))
+                label.set_tooltip(le, array.get(sTipBase, iMovS) + "\nID " + array.get(sId, iMovS) + "\nPrediksi ~" + str.format_time(time + futureX * timeframe.in_seconds() * 1000, "HH:mm", "Asia/Jakarta"))
+    iMovS := iMovS + 1
+
+// ----- grey out finished setups (v7: retired) -----
+// v6.1 greyed finished setups here, once, via the buyLblDone /
+// sellLblDone flag. In v7 the §2e finalize sweep greys the entry
+// label and deletes the TP/SL tags atomically at the final state,
+// so there is no separate grey-out pass and no done-flag.
+
+
+// ---------- plots: EMAs + swing markers only ----------
+// v2 plotted permanent horizontal Entry/SL/TP lines — removed in
+// v3. Levels are shown as text tags only. EMA lines stay: they are
+// sloping trend context, not horizontal levels.
+plot(ema9, "EMA 9", color.new(color.blue, 30))
+plot(ema21, "EMA 21", color.new(color.orange, 30))
+
+// Swing markers (confirmed swingLen bars later — delay is explicit).
+// ta.pivothigh/low only confirm a pivot swingLen bars after it forms,
+// and offset=-swingLen draws the marker back at the pivot bar.
+plotshape(showPivots and not na(ph), "Swing High", shape.triangledown, location.abovebar, color.red, size=size.tiny, offset=-swingLen)
+plotshape(showPivots and not na(pl), "Swing Low", shape.triangleup, location.belowbar, color.teal, size=size.tiny, offset=-swingLen)
+
+// ---------- prediction engine, part 2: PATTERN MATCHING (live only) ----------
+// Nearest-twin scan over the last twinLookback bars. The current
+// pattern is the last patternLen ATR-normalised returns; each
+// candidate window is scored by squared distance, and the top
+// twinCount windows are kept. For each twin, the forward move at
+// horizons 1/3/5/10/15 (in ATR units) is recorded. The scan runs
+// ONLY on the last bar AND only on a confirmed bar, so the
+// projection is built purely from closed bars and never repaints
+// intrabar. Cost: ~lookback x patternLen operations once per bar
+// close — cheap. Running the same scan on EVERY historical bar
+// would exceed Pine's execution limits, which is why historical
+// validation evaluates the rule score instead (see the audit doc).
+// Twin probabilities at H15: a twin counts as Bull if its 15-bar
+// forward move exceeds +0.5 ATR, Bear if below -0.5 ATR, else Side.
+var float twinBullPct = na
+var float twinBearPct = na
+var float twinSidePct = na
+var float selBullPct = na
+var float selBearPct = na
+var float selSidePct = na
+var float twMeanSel = na
+var float twMean1 = na
+var float twMean3 = na
+var float twMean5 = na
+var float twMean10 = na
+var float twMean15 = na
+var int nTwins = 0
+var int fcDir = 0
+var int prevFcDir = 0
+var line[] projLines = array.new_line(0)
+var label projLabel = na
+
+if barstate.islast and barstate.isconfirmed and showProjection
+    while array.size(projLines) > 0
+        line.delete(array.shift(projLines))
+    if not na(projLabel)
+        label.delete(projLabel)
+        projLabel := na
+    nTwins := 0
+    twinBullPct := na
+    twinBearPct := na
+    twinSidePct := na
+    selBullPct := na
+    selBearPct := na
+    selSidePct := na
+    twMeanSel := na
+    twMean1 := na
+    twMean3 := na
+    twMean5 := na
+    twMean10 := na
+    twMean15 := na
+    fcDir := 0
+    fcProb := na
+    if bar_index >= twinLookback + patternLen + 20 and not na(atrVal) and atrVal > 0
+        topDist = array.new_float(twinCount, 1000000000000.0)
+        topD = array.new_int(twinCount, -1)
+        fwd1 = array.new_float(twinCount, na)
+        fwd3 = array.new_float(twinCount, na)
+        fwd5 = array.new_float(twinCount, na)
+        fwd10 = array.new_float(twinCount, na)
+        fwd15 = array.new_float(twinCount, na)
+        for d = 16 to twinLookback
+            dist = 0.0
+            valid = true
+            for k = 0 to patternLen - 1
+                aNow = atrVal[k]
+                aTwin = atrVal[d + k]
+                if na(aNow) or na(aTwin) or aNow <= 0 or aTwin <= 0
+                    valid := false
+                    break
+                rNow = (close[k] - close[k + 1]) / aNow
+                rTwin = (close[d + k] - close[d + k + 1]) / aTwin
+                dist := dist + (rNow - rTwin) * (rNow - rTwin)
+            if valid
+                worstIdx = 0
+                worstVal = array.get(topDist, 0)
+                for i = 1 to twinCount - 1
+                    v = array.get(topDist, i)
+                    if v > worstVal
+                        worstVal := v
+                        worstIdx := i
+                if dist < worstVal
+                    array.set(topDist, worstIdx, dist)
+                    array.set(topD, worstIdx, d)
+                    array.set(fwd1, worstIdx, (close[d - 1] - close[d]) / atrVal[d])
+                    array.set(fwd3, worstIdx, (close[d - 3] - close[d]) / atrVal[d])
+                    array.set(fwd5, worstIdx, (close[d - 5] - close[d]) / atrVal[d])
+                    array.set(fwd10, worstIdx, (close[d - 10] - close[d]) / atrVal[d])
+                    array.set(fwd15, worstIdx, (close[d - 15] - close[d]) / atrVal[d])
+        nT = 0
+        s1 = 0.0
+        s3 = 0.0
+        s5 = 0.0
+        s10 = 0.0
+        s15 = 0.0
+        q1 = 0.0
+        q3 = 0.0
+        q5 = 0.0
+        q10 = 0.0
+        q15 = 0.0
+        bullC = 0
+        bearC = 0
+        sideC = 0
+        for i = 0 to twinCount - 1
+            if array.get(topD, i) >= 0
+                nT := nT + 1
+                f1 = array.get(fwd1, i)
+                f3 = array.get(fwd3, i)
+                f5 = array.get(fwd5, i)
+                f10 = array.get(fwd10, i)
+                f15 = array.get(fwd15, i)
+                s1 := s1 + f1
+                s3 := s3 + f3
+                s5 := s5 + f5
+                s10 := s10 + f10
+                s15 := s15 + f15
+                q1 := q1 + f1 * f1
+                q3 := q3 + f3 * f3
+                q5 := q5 + f5 * f5
+                q10 := q10 + f10 * f10
+                q15 := q15 + f15 * f15
+                if f15 > 0.5
+                    bullC := bullC + 1
+                else if f15 < -0.5
+                    bearC := bearC + 1
+                else
+                    sideC := sideC + 1
+        nTwins := nT
+        if nT > 0
+            selBullC = 0
+            selBearC = 0
+            selSideC = 0
+            for i = 0 to twinCount - 1
+                if array.get(topD, i) >= 0
+                    fSel = array.get(fwd1, i)
+                    if predHorizon == 3
+                        fSel := array.get(fwd3, i)
+                    else if predHorizon == 5
+                        fSel := array.get(fwd5, i)
+                    else if predHorizon == 10
+                        fSel := array.get(fwd10, i)
+                    else if predHorizon == 15
+                        fSel := array.get(fwd15, i)
+                    if fSel > 0.5
+                        selBullC := selBullC + 1
+                    else if fSel < -0.5
+                        selBearC := selBearC + 1
+                    else
+                        selSideC := selSideC + 1
+            selBullPct := 100.0 * selBullC / nT
+            selBearPct := 100.0 * selBearC / nT
+            selSidePct := 100.0 * selSideC / nT
+        if nT > 0
+            twMean1 := s1 / nT
+            twMean3 := s3 / nT
+            twMean5 := s5 / nT
+            twMean10 := s10 / nT
+            twMean15 := s15 / nT
+            sd1 = math.sqrt(math.max(q1 / nT - twMean1 * twMean1, 0.0))
+            sd3 = math.sqrt(math.max(q3 / nT - twMean3 * twMean3, 0.0))
+            sd5 = math.sqrt(math.max(q5 / nT - twMean5 * twMean5, 0.0))
+            sd10 = math.sqrt(math.max(q10 / nT - twMean10 * twMean10, 0.0))
+            sd15 = math.sqrt(math.max(q15 / nT - twMean15 * twMean15, 0.0))
+            twinBullPct := 100.0 * bullC / nT
+            twinBearPct := 100.0 * bearC / nT
+            twinSidePct := 100.0 * sideC / nT
+            // Combined forecast: twins and rule score must not
+            // contradict each other for a directional call. A
+            // strong twin majority (>= 70%) can call direction
+            // on its own; a moderate majority (>= 60%) needs the
+            // rule score to agree (or at least not oppose it).
+            // Anything else is SIDEWAYS. fcProb is the twin
+            // percentage of the chosen direction — always with n.
+            twMeanSel := twMean1
+            if predHorizon == 3
+                twMeanSel := twMean3
+            else if predHorizon == 5
+                twMeanSel := twMean5
+            else if predHorizon == 10
+                twMeanSel := twMean10
+            else if predHorizon == 15
+                twMeanSel := twMean15
+            if nT >= 5
+                if selBullPct >= 60 and predDir >= 0
+                    fcDir := 1
+                    fcProb := selBullPct
+                else if selBearPct >= 60 and predDir <= 0
+                    fcDir := -1
+                    fcProb := selBearPct
+                else if selBullPct >= 70
+                    fcDir := 1
+                    fcProb := selBullPct
+                else if selBearPct >= 70
+                    fcDir := -1
+                    fcProb := selBearPct
+                else
+                    fcDir := 0
+                    fcProb := selSidePct
+            else
+                fcDir := predDir
+                fcProb := na
+            if fcDir == 1 and prevFcDir != 1
+                fcBullEvent := true
+            if fcDir == -1 and prevFcDir != -1
+                fcBearEvent := true
+            prevFcDir := fcDir
+            // Draw the projection: expected path (mean of twins,
+            // yellow), bullish scenario (mean + 1 std, teal),
+            // bearish scenario (mean - 1 std, red) and sideways
+            // scenario (flat at close, gray). All DASHED, all to
+            // the right of the last candle, xloc.bar_index so
+            // future bars are addressable. These are expectations
+            // from historical twins, NOT actual price data.
+            offs = array.from(0, 1, 3, 5, 10, 15)
+            cols = array.new_color(0)
+            array.push(cols, color.new(color.yellow, 0))
+            array.push(cols, color.new(color.teal, 0))
+            array.push(cols, color.new(color.red, 0))
+            array.push(cols, color.new(color.gray, 0))
+            pts = array.new_float(24, na)
+            array.set(pts, 0, close)
+            array.set(pts, 1, close + twMean1 * atrVal)
+            array.set(pts, 2, close + twMean3 * atrVal)
+            array.set(pts, 3, close + twMean5 * atrVal)
+            array.set(pts, 4, close + twMean10 * atrVal)
+            array.set(pts, 5, close + twMean15 * atrVal)
+            array.set(pts, 6, close)
+            array.set(pts, 7, close + (twMean1 + sd1) * atrVal)
+            array.set(pts, 8, close + (twMean3 + sd3) * atrVal)
+            array.set(pts, 9, close + (twMean5 + sd5) * atrVal)
+            array.set(pts, 10, close + (twMean10 + sd10) * atrVal)
+            array.set(pts, 11, close + (twMean15 + sd15) * atrVal)
+            array.set(pts, 12, close)
+            array.set(pts, 13, close + (twMean1 - sd1) * atrVal)
+            array.set(pts, 14, close + (twMean3 - sd3) * atrVal)
+            array.set(pts, 15, close + (twMean5 - sd5) * atrVal)
+            array.set(pts, 16, close + (twMean10 - sd10) * atrVal)
+            array.set(pts, 17, close + (twMean15 - sd15) * atrVal)
+            array.set(pts, 18, close)
+            array.set(pts, 19, close)
+            array.set(pts, 20, close)
+            array.set(pts, 21, close)
+            array.set(pts, 22, close)
+            array.set(pts, 23, close)
+            for p = 0 to 3
+                pc = array.get(cols, p)
+                for s = 0 to 4
+                    x1 = bar_index + array.get(offs, s)
+                    y1 = array.get(pts, p * 6 + s)
+                    x2 = bar_index + array.get(offs, s + 1)
+                    y2 = array.get(pts, p * 6 + s + 1)
+                    array.push(projLines, line.new(x1, y1, x2, y2, xloc=xloc.bar_index, color=pc, style=line.style_dashed, width=1))
+            projLabel := label.new(bar_index + predHorizon, close + twMeanSel * atrVal, "PROYEKSI " + str.tostring(predHorizon) + " bar — bukan harga aktual", style=label.style_label_up, color=color.new(color.black, 25), textcolor=color.yellow, size=lblSize)
+
+// ---------- v5 (G9/G11): FVG + data-availability display text ----------
+// Computed once here so the prediction panel and the status table
+// show the same text. dataMissing is true while the chart has too
+// few bars for the twin scan (twinLookback + patternLen + 20) or
+// ATR is na — the zone machine simply never fires then, silently,
+// so this row states it instead.
+fvgTxt = "— none (0)"
+if fvgBull
+    fvgTxt := "BULL gap +10"
+else if fvgBear
+    fvgTxt := "BEAR gap -10"
+dataMissing = bar_index < twinLookback + patternLen + 20 or na(atrVal)
+needBars = math.max(twinLookback + patternLen + 20 - bar_index, 0)
+dataTxt = "OK"
+if dataMissing
+    if bar_index < twinLookback + patternLen + 20
+        dataTxt := "DATA UNAVAILABLE — need " + str.tostring(needBars, "#") + " bars"
+    else
+        dataTxt := "DATA UNAVAILABLE — ATR na"
+
+// ---------- tables ----------
+// Status table (v2, plus the setup source tag) — top right.
+var table statusTable = table.new(position.top_right, 2, 10, bgcolor=color.new(color.black, 25), border_width=1)
+// QRR panel (v6, V4) — top left, compact 2x6: title + timeframe,
+// current price, BUY price, SELL price, prediction, data status.
+// Replaces the 9-row v3 forecast diagnostic; rule score / pattern /
+// path / volatility / FVG rows leave the panel (engine unchanged).
+var table predTable = table.new(position.top_left, 2, 7, bgcolor=color.new(color.black, 25), border_width=1)
+// Validation table (new in v3) — bottom left.
+var table valTable = table.new(position.bottom_left, 7, 7, bgcolor=color.new(color.black, 25), border_width=1)
+// Setup hit-rate table (new in v3) — bottom centre.
+var table setupTable = table.new(position.bottom_center, 8, 4, bgcolor=color.new(color.black, 25), border_width=1)
+// Signal history table (v2) — bottom right.
+var table histTable = table.new(position.bottom_right, 1, 11, bgcolor=color.new(color.black, 25), border_width=1)
+
+if showPanel and barstate.islast
+    table.cell(statusTable, 0, 0, "MTF", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 0, "Trend", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 0, 1, "M5", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 1, f_trendText(mtfM5), text_color=f_trendColor(mtfM5), text_size=size.small)
+    table.cell(statusTable, 0, 2, "M15", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 2, f_trendText(mtfM15), text_color=f_trendColor(mtfM15), text_size=size.small)
+    table.cell(statusTable, 0, 3, "H1", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 3, f_trendText(mtfH1), text_color=f_trendColor(mtfH1), text_size=size.small)
+    table.cell(statusTable, 0, 4, "H4", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 4, f_trendText(mtfH4), text_color=f_trendColor(mtfH4), text_size=size.small)
+    // v7: oldest live pending per side (+ live count), else the
+    // last finished outcome, else NONE.
+    buyStateTxt = "NONE"
+    if array.size(bState) > 0
+        buyStateTxt := f_stateText(array.get(bState, 0))
+        if not na(array.get(bResult, 0))
+            buyStateTxt := buyStateTxt + " " + array.get(bResult, 0)
+        if not na(array.get(bSource, 0))
+            buyStateTxt := buyStateTxt + " [" + array.get(bSource, 0) + "]"
+        if array.size(bState) > 1
+            buyStateTxt := buyStateTxt + " ×" + str.tostring(array.size(bState))
+    else if not na(lastBuyOutcome)
+        buyStateTxt := lastBuyOutcome
+    table.cell(statusTable, 0, 5, "BUY", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 5, buyStateTxt, text_color=color.teal, text_size=size.small)
+    sellStateTxt = "NONE"
+    if array.size(sState) > 0
+        sellStateTxt := f_stateText(array.get(sState, 0))
+        if not na(array.get(sResult, 0))
+            sellStateTxt := sellStateTxt + " " + array.get(sResult, 0)
+        if not na(array.get(sSource, 0))
+            sellStateTxt := sellStateTxt + " [" + array.get(sSource, 0) + "]"
+        if array.size(sState) > 1
+            sellStateTxt := sellStateTxt + " ×" + str.tostring(array.size(sState))
+    else if not na(lastSellOutcome)
+        sellStateTxt := lastSellOutcome
+    table.cell(statusTable, 0, 6, "SELL", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 6, sellStateTxt, text_color=color.red, text_size=size.small)
+    table.cell(statusTable, 0, 7, "LAST", text_color=color.white, text_size=size.small)
+    lastTxt = "—"
+    if array.size(sigHist) > 0
+        lastTxt := array.get(sigHist, array.size(sigHist) - 1)
+    table.cell(statusTable, 1, 7, lastTxt, text_color=color.gray, text_size=size.small)
+    table.cell(statusTable, 0, 8, "DATA", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 8, dataTxt, text_color=dataMissing ? color.red : color.gray, text_size=size.small)
+    table.cell(statusTable, 0, 9, "NO SETUP", text_color=color.white, text_size=size.small)
+    table.cell(statusTable, 1, 9, str.tostring(noValidCycles) + " / " + str.tostring(evalCycles) + " cycles", text_color=color.gray, text_size=size.small)
+
+    if showHist
+        // v7: the structured per-prediction record (h*) is the
+        // source of truth here (ID + side + entry + final outcome +
+        // highest TP reached before an SL). sigHist stays as the
+        // append-only text log for compatibility.
+        table.cell(histTable, 0, 0, "RIWAYAT PREDIKSI v7 (10 terakhir)", text_color=color.white, text_size=size.small)
+        for i = 1 to 10
+            idx = array.size(hId) - i
+            txt = ""
+            if idx >= 0
+                txt := array.get(hId, idx) + " " + array.get(hSide, idx) + " " + str.tostring(array.get(hEntry, idx), format.mintick) + " → " + array.get(hOutcome, idx)
+                if array.get(hHiTp, idx) > 0 and array.get(hOutcome, idx) == "STOPPED -1R"
+                    txt := txt + " · TP" + str.tostring(array.get(hHiTp, idx))
+            table.cell(histTable, 0, i, txt, text_color=color.gray, text_size=size.small)
+
+if showPredPanel and barstate.islast
+    fcTxt = "—"
+    if na(fcProb)
+        fcTxt := f_dirText(fcDir) + " — small n, not reliable"
+    else if fcDir > 0
+        fcTxt := "BULL " + str.tostring(fcProb, "#.#") + "% (n=" + str.tostring(nTwins) + ")"
+    else if fcDir < 0
+        fcTxt := "BEAR " + str.tostring(fcProb, "#.#") + "% (n=" + str.tostring(nTwins) + ")"
+    else
+        fcTxt := "SIDE " + str.tostring(fcProb, "#.#") + "% (n=" + str.tostring(nTwins) + ")"
+    scoreTxt = "—"
+    if not na(predScore)
+        scoreTxt := str.tostring(predScore, "#.#")
+        if predScore > 0
+            scoreTxt := "+" + scoreTxt
+        scoreTxt := scoreTxt + " " + f_strength(predScore)
+    // v6 (V4): compact QRR panel — title + timeframe, current price,
+    // BUY/SELL entry prices (with CONF + R:R while pending), combined
+    // forecast + rule score, data status. The v3 diagnostic rows
+    // (pattern split, path, volatility, FVG, method, projection note)
+    // leave the panel; the engine still computes them.
+    tfTxt = timeframe.period
+    if timeframe.isintraday and timeframe.multiplier < 60
+        tfTxt := str.tostring(timeframe.multiplier) + "m"
+    else if timeframe.period == "60"
+        tfTxt := "H1"
+    else if timeframe.period == "240"
+        tfTxt := "H4"
+    // v7: oldest live pending per side (+ live count when > 1).
+    buyPanelTxt = "—"
+    if array.size(bEntry) > 0
+        buyPanelTxt := str.tostring(array.get(bEntry, 0), format.mintick)
+        if array.get(bState, 0) == S_PENDING and not na(array.get(bConf, 0)) and not na(array.get(bRR, 0))
+            buyPanelTxt := buyPanelTxt + " · " + str.tostring(array.get(bConf, 0), "#") + " · 1:" + str.tostring(array.get(bRR, 0), "#.#")
+        if array.size(bEntry) > 1
+            buyPanelTxt := buyPanelTxt + " (×" + str.tostring(array.size(bEntry)) + ")" 
+    sellPanelTxt = "—"
+    if array.size(sEntry) > 0
+        sellPanelTxt := str.tostring(array.get(sEntry, 0), format.mintick)
+        if array.get(sState, 0) == S_PENDING and not na(array.get(sConf, 0)) and not na(array.get(sRR, 0))
+            sellPanelTxt := sellPanelTxt + " · " + str.tostring(array.get(sConf, 0), "#") + " · 1:" + str.tostring(array.get(sRR, 0), "#.#")
+        if array.size(sEntry) > 1
+            sellPanelTxt := sellPanelTxt + " (×" + str.tostring(array.size(sEntry)) + ")" 
+    table.cell(predTable, 0, 0, "GOLD MIRROR AI", text_color=color.white, text_size=size.small)
+    table.cell(predTable, 1, 0, tfTxt, text_color=color.white, text_size=size.small)
+    table.cell(predTable, 0, 1, "Harga", text_color=color.white, text_size=size.small)
+    table.cell(predTable, 1, 1, str.tostring(close, format.mintick), text_color=color.white, text_size=size.small)
+    table.cell(predTable, 0, 2, "BUY", text_color=color.green, text_size=size.small)
+    table.cell(predTable, 1, 2, buyPanelTxt, text_color=color.green, text_size=size.small)
+    table.cell(predTable, 0, 3, "SELL", text_color=color.red, text_size=size.small)
+    table.cell(predTable, 1, 3, sellPanelTxt, text_color=color.red, text_size=size.small)
+    table.cell(predTable, 0, 4, "Prediksi", text_color=color.white, text_size=size.small)
+    table.cell(predTable, 1, 4, fcTxt + " · " + scoreTxt, text_color=color.yellow, text_size=size.small)
+    table.cell(predTable, 0, 5, "Data", text_color=color.white, text_size=size.small)
+    table.cell(predTable, 1, 5, dataTxt, text_color=dataMissing ? color.red : color.gray, text_size=size.small)
+    table.cell(predTable, 0, 6, "NO SETUP", text_color=color.white, text_size=size.small)
+    table.cell(predTable, 1, 6, str.tostring(noValidCycles) + " / " + str.tostring(evalCycles) + " cycles", text_color=color.gray, text_size=size.small)
+
+if showValidation and barstate.islast
+    table.cell(valTable, 0, 0, "H", text_color=color.white, text_size=size.small)
+    table.cell(valTable, 1, 0, "n", text_color=color.white, text_size=size.small)
+    table.cell(valTable, 2, 0, "Acc", text_color=color.white, text_size=size.small)
+    table.cell(valTable, 3, 0, "P(Bull)", text_color=color.white, text_size=size.small)
+    table.cell(valTable, 4, 0, "R(Bull)", text_color=color.white, text_size=size.small)
+    table.cell(valTable, 5, 0, "P(Bear)", text_color=color.white, text_size=size.small)
+    table.cell(valTable, 6, 0, "R(Bear)", text_color=color.white, text_size=size.small)
+    for hIdx = 0 to 4
+        n = array.get(accN, hIdx)
+        accTxt = f_pctTxt(array.get(accCorr, hIdx), n)
+        if n > 0 and n < 30
+            accTxt := accTxt + "*"
+        table.cell(valTable, 0, hIdx + 1, "H" + str.tostring(array.get(horizons, hIdx)), text_color=color.white, text_size=size.small)
+        table.cell(valTable, 1, hIdx + 1, str.tostring(n), text_color=color.white, text_size=size.small)
+        table.cell(valTable, 2, hIdx + 1, accTxt, text_color=color.white, text_size=size.small)
+        table.cell(valTable, 3, hIdx + 1, f_pctTxt(array.get(accTpB, hIdx), array.get(accPredB, hIdx)), text_color=color.white, text_size=size.small)
+        table.cell(valTable, 4, hIdx + 1, f_pctTxt(array.get(accTpB, hIdx), array.get(accActB, hIdx)), text_color=color.white, text_size=size.small)
+        table.cell(valTable, 5, hIdx + 1, f_pctTxt(array.get(accTpS, hIdx), array.get(accPredS, hIdx)), text_color=color.white, text_size=size.small)
+        table.cell(valTable, 6, hIdx + 1, f_pctTxt(array.get(accTpS, hIdx), array.get(accActS, hIdx)), text_color=color.white, text_size=size.small)
+    table.cell(valTable, 0, 6, "*) n<30 small sample — in-sample, not out-of-sample", text_color=color.gray, text_size=size.small)
+    table.cell(valTable, 1, 6, "", text_color=color.gray, text_size=size.small)
+    table.cell(valTable, 2, 6, "", text_color=color.gray, text_size=size.small)
+    table.cell(valTable, 3, 6, "", text_color=color.gray, text_size=size.small)
+    table.cell(valTable, 4, 6, "", text_color=color.gray, text_size=size.small)
+    table.cell(valTable, 5, 6, "", text_color=color.gray, text_size=size.small)
+    table.cell(valTable, 6, 6, "", text_color=color.gray, text_size=size.small)
+
+    table.cell(setupTable, 0, 0, "SRC", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 1, 0, "TRIG", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 2, 0, "TP1", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 3, 0, "TP2", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 4, 0, "TP3", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 5, 0, "SL", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 6, 0, "INV", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 7, 0, "EXP", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 0, 1, "ORDERBLOCK", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 1, 1, str.tostring(obTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 2, 1, f_pctTxt(obTp1, obTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 3, 1, f_pctTxt(obTp2, obTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 4, 1, f_pctTxt(obTp3, obTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 5, 1, f_pctTxt(obStop, obTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 6, 1, str.tostring(obInv), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 7, 1, str.tostring(obExp), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 0, 2, "PREDICTIVE", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 1, 2, str.tostring(prTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 0, 3, "NO SETUP", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 1, 3, str.tostring(noValidCycles), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 2, 3, "cycles", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 3, 3, "dari " + str.tostring(evalCycles), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 4, 3, "", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 5, 3, "", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 6, 3, "", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 7, 3, "", text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 2, 2, f_pctTxt(prTp1, prTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 3, 2, f_pctTxt(prTp2, prTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 4, 2, f_pctTxt(prTp3, prTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 5, 2, f_pctTxt(prStop, prTrig), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 6, 2, str.tostring(prInv), text_color=color.white, text_size=size.small)
+    table.cell(setupTable, 7, 2, str.tostring(prExp), text_color=color.white, text_size=size.small)
+
+// ---------- alerts: one condition per event, each flag true for exactly one bar ----------
+// Because every event flag is set only on the bar its state transition
+// happens, no alert can fire twice for the same event. Forecast alerts
+// fire when the combined forecast direction changes on a bar close.
+alertcondition(buyZoneEvent, "Zona BUY baru", "Gold Mirror: zona BUY baru {{ticker}} @ {{close}}")
+alertcondition(sellZoneEvent, "Zona SELL baru", "Gold Mirror: zona SELL baru {{ticker}} @ {{close}}")
+alertcondition(buyTriggerEvent, "BUY terkonfirmasi", "Gold Mirror: BUY terkonfirmasi {{ticker}} entry {{close}}")
+alertcondition(sellTriggerEvent, "SELL terkonfirmasi", "Gold Mirror: SELL terkonfirmasi {{ticker}} entry {{close}}")
+alertcondition(buyTp1Event, "BUY TP1", "Gold Mirror: BUY TP1 tercapai {{ticker}}")
+alertcondition(buyTp2Event, "BUY TP2", "Gold Mirror: BUY TP2 tercapai {{ticker}}")
+alertcondition(buyTp3Event, "BUY TP3", "Gold Mirror: BUY TP3 tercapai {{ticker}}")
+alertcondition(sellTp1Event, "SELL TP1", "Gold Mirror: SELL TP1 tercapai {{ticker}}")
+alertcondition(sellTp2Event, "SELL TP2", "Gold Mirror: SELL TP2 tercapai {{ticker}}")
+alertcondition(sellTp3Event, "SELL TP3", "Gold Mirror: SELL TP3 tercapai {{ticker}}")
+alertcondition(buyStopEvent, "BUY Stop Loss", "Gold Mirror: BUY Stop Loss tercapai {{ticker}}")
+alertcondition(sellStopEvent, "SELL Stop Loss", "Gold Mirror: SELL Stop Loss tercapai {{ticker}}")
+alertcondition(buyInvalidEvent, "BUY zona invalid", "Gold Mirror: zona BUY invalid {{ticker}}")
+alertcondition(sellInvalidEvent, "SELL zona invalid", "Gold Mirror: zona SELL invalid {{ticker}}")
+alertcondition(buyExpireEvent, "BUY zona kedaluwarsa", "Gold Mirror: zona BUY kedaluwarsa {{ticker}}")
+alertcondition(sellExpireEvent, "SELL zona kedaluwarsa", "Gold Mirror: zona SELL kedaluwarsa {{ticker}}")
+alertcondition(fcBullEvent, "Forecast BULL", "Gold Mirror: forecast berubah BULL {{ticker}} @ {{close}}")
+alertcondition(fcBearEvent, "Forecast BEAR", "Gold Mirror: forecast berubah BEAR {{ticker}} @ {{close}}")
